@@ -1,7 +1,7 @@
 # LLM4MOR: Large Language Model for Mathematical Optimization Reformulation
 ## Zhao-Wei Wang, Yan-Jie Lu, Wei-Kun Chen, Yu-Hong Dai
 
-LLM4MOR is a research framework for using large language models (LLMs) to reformulate mathematical optimization problems. Its objective is to reduce solution time by reformulation, while preserving the mathematical meaning of the original model.
+[LLM4MOR](https://llm4mor.github.io/) is a research framework for using large language models (LLMs) to reformulate mathematical optimization problems. Its objective is to reduce solution time by reformulation, while preserving the mathematical meaning of the original model.
 The framework does not replace an optimization solver. Instead, it asks an LLM to propose an equivalent (reformulated) model and verifies the resulting solution in the original model.
 Currently, modeling languages AMPL and MiniZinc are supported; other formats can be extended using this framework.
 
