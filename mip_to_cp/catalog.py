@@ -1,0 +1,182 @@
+"""Select integer MIPLIB instances and read optional, bounded modelling evidence."""
+
+import csv
+import re
+from contextlib import contextmanager
+from io import TextIOWrapper
+from pathlib import Path
+from zipfile import ZipFile
+
+_INDEX_NAMES = ("MIPLIB2017_index.csv", "MIPLIB2017_coverage.csv")
+_COUNTS = {"binaries": "二元变量数", "integers": "一般整数变量数",
+           "continuous": "连续变量数", "constraints": "约束数"}
+_FLAGS = {"benchmark": "Benchmark_v2", "has_source": "有建模源码或同族模板",
+          "has_ampl": "可由AMPL读取", "ampl_with_data": "AMPL有对应实例数据",
+          "has_reference_mzn": "有MiniZinc源码", "has_description": "有问题描述"}
+
+
+@contextmanager
+def _open_index(path):
+    """Open the published CSV or the index member of its offline bundle."""
+    if path.is_dir():
+        candidates = [path / name for name in _INDEX_NAMES]
+        path = next((candidate for candidate in candidates if candidate.is_file()), candidates[0])
+    if path.suffix.lower() == ".zip":
+        with ZipFile(path) as archive:
+            for filename in _INDEX_NAMES:
+                matches = [name for name in archive.namelist() if Path(name).name == filename]
+                if len(matches) > 1:
+                    raise ValueError(f"Ambiguous catalog in {path}: {matches}")
+                if matches:
+                    with archive.open(matches[0]) as raw, TextIOWrapper(
+                        raw, encoding="utf-8-sig", newline=""
+                    ) as stream:
+                        yield stream
+                    return
+            raise ValueError(f"No MIPLIB index CSV in {path}")
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        yield stream
+
+
+def catalog_rows(index: Path, scope: str) -> list[dict]:
+    """Rank original models with zero continuous variables in benchmark or collection.
+
+    P1 has an AMPL-readable model plus instance data (possibly embedded). P2 has
+    another MIP source or a family template. P3 has a description, a separate
+    data file, or both. P4 has only the matrix under the blind protocol. Expert
+    MiniZinc models are held out throughout; a separately indexed .dzn counts
+    independently. Within tiers prefer more of these two kinds of evidence,
+    then fewer variables, fewer constraints and instance name. These flags are
+    catalog metadata: a run may lack the archive or filter a file's contents.
+    """
+    if scope not in ("benchmark", "collection"):
+        raise ValueError("scope must be 'benchmark' or 'collection'")
+    result = []
+    seen = set()
+    with _open_index(Path(index)) as stream:
+        reader = csv.DictReader(stream)
+        missing = {"实例", *_COUNTS.values(), *_FLAGS.values()} - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(f"Missing catalog columns: {', '.join(sorted(missing))}")
+        for raw in reader:
+            name = (raw["实例"] or "").strip()
+            if not name or name in seen:
+                raise ValueError(f"Missing or duplicate instance at CSV line {reader.line_num}: {name!r}")
+            seen.add(name)
+            row = {"instance": name}
+            for key, column in _COUNTS.items():
+                try:
+                    row[key] = int(raw[column])
+                    if row[key] < 0:
+                        raise ValueError
+                except (ValueError, TypeError):
+                    raise ValueError(f"Invalid count for {name}, {column}: {raw[column]!r}") from None
+            for key, column in _FLAGS.items():
+                if raw[column] not in ("0", "1"):
+                    raise ValueError(f"Invalid flag for {name}, {column}: {raw[column]!r}")
+                row[key] = raw[column] == "1"
+            if row["continuous"] or (scope == "benchmark" and not row["benchmark"]):
+                continue
+            data_note = raw.get("数据或状态") or ""
+            has_data = row["ampl_with_data"] or any(
+                part.strip().lower().endswith((".dzn", ".dat", ".dzn.gz", ".dat.gz"))
+                for part in data_note.split("|")
+            )
+            if row["ampl_with_data"]:
+                tier, reason = "P1", "AMPL-readable model and matching instance data"
+            elif row["has_ampl"] or (row["has_source"] and not row["has_reference_mzn"]):
+                tier, reason = "P2", "MIP modelling source or family template"
+            elif row["has_description"] and has_data:
+                tier, reason = "P3", "Problem description and indexed instance data"
+            elif has_data:
+                tier, reason = "P3", "Indexed instance data only"
+            elif row["has_description"]:
+                tier, reason = "P3", "Problem description only"
+            else:
+                tier, reason = "P4", "MPS only"
+            row.update(tier=tier, tier_reason=reason, has_instance_data=has_data,
+                       language=raw.get("源码语言", ""),
+                       description=_description(raw) if row["has_description"] else "",
+                       group=raw.get("官网模型组", ""), source_location=raw.get("源码在models.zip中的位置", ""),
+                       data_note=data_note, url=raw.get("官网实例页", ""))
+            result.append(row)
+    return sorted(result, key=lambda r: (
+        r["tier"], -(r["has_instance_data"] + r["has_description"]), r["binaries"] + r["integers"],
+        r["constraints"], r["instance"],
+    ))
+
+
+# Limits include truncation markers. The first requested files take priority.
+_FILE_CHARS = 12000
+_TOTAL_CHARS = 32000
+_ALLOWED = {".md", ".txt", ".lp", ".mod", ".dat", ".dzn", ".py", ".cpp",
+            ".zpl", ".sas", ".smp", ".magma"}
+_OUTPUT_DIRS = {"solution", "solutions", "results", "outputs", "output"}
+_OUTPUT_NAME = re.compile(
+    r"(?:^|[^a-z0-9])(?:sol|solu|solutions?|outputs?|results?|answers?|incumbents?|"
+    r"verification|optimum|warm[-_ ]?starts?|known[-_ ]?(?:best|optimum|optimal|objective)|"
+    r"best[-_ ]?(?:known|objective|bound)|optimal[-_ ]?(?:value|objective))(?=[^a-z0-9]|$)"
+    r"|已知(?:解|最优)|参考解|最优解|答案", re.I,
+)
+# Check contents as well as paths so plain-text copies of solver output and
+# annotated descriptions cannot expose their targets via common answer formats.
+_ANSWER = re.compile(
+    r"^\s*(?:=(?:opt|best|inf|unkn|unbd|unbounded)=|(?:solution|model)\s+status\s*[:=]|"
+    r"(?:optimal|feasible|infeasible|unbounded)\s*$|(?:#{1,3}\s*)?solution for model\b|"
+    r"=+\s*(?:UNSATISFIABLE|UNBOUNDED|UNKNOWN)\s*=+)"
+    r"|\b(?:known[-_ ]+(?:optimum|optimal|objective)|optimal[-_ ]+(?:objective|value)|"
+    r"best[-_ ]+(?:known|objective|bound|solution)|objective[-_ ]+(?:value|bound)|incumbent|"
+    r"optimal[-_ ]+solution|objval|optimum)\s*(?:(?:is|of|at)\s+|[:=]\s*)?[-+]?\d"
+    r"|^\s*[#%*]?\s*(?:objective|_objective|opt|optimal|best)\s*[:=]\s*"
+    r"[-+]?[\d.]+(?:[eE][-+]?\d+)?\s*[;,]?\s*$"
+    r'|"(?:objective|objectiveValue|bestObjectiveBound)"\s*:\s*[-+]?\d'
+    r"|^\s*(?:best |optimal )?solution\s*[:=]\s*\S"
+    r"|(?:最优(?:值|解|目标)|已知最好(?:值|解)|参考目标值)\s*[:：=为是]?\s*[-+]?\d",
+    re.I | re.M,
+)
+_MZN_SOURCE = re.compile(
+    r"^\s*(?:solve\s+(?:satisfy|minimize|maximize)\b|include\s+\"[^\"\n]+\.mzn\"|"
+    r"constraint\s+(?:forall\s*\(|all_different\s*\(|alldifferent\s*\())",
+    re.I | re.M,
+)
+_TRUNCATED = "\n[TRUNCATED: only a prefix of this file is included]"
+
+
+def _description(raw):
+    text = raw.get("中文问题简介") or raw.get("官网简介开头", "")
+    return "" if _ANSWER.search(text) else text
+
+
+def load_evidence(files: list[Path], *, allow_reference_mzn: bool = False) -> dict[str, str]:
+    """Read supplementary text without executing it. Keys are supplied path strings.
+
+    Known-answer artifacts and unsupported types are omitted. MiniZinc source
+    requires explicit opt-in; its .dzn data can be supplied independently.
+    Explicit inputs that cannot be opened raise OSError. A per-file and total
+    character budget limit the prompt; a shortened file is marked in its value.
+    """
+    result = {}
+    remaining = _TOTAL_CHARS
+    for item in files:
+        path = Path(item)
+        suffix = path.suffix.lower()
+        if str(path) in result:
+            continue
+        if not allow_reference_mzn and ".mzn" in [ext.lower() for ext in path.suffixes]:
+            continue
+        if suffix not in _ALLOWED and not (allow_reference_mzn and suffix == ".mzn"):
+            continue
+        if _OUTPUT_NAME.search(path.name) or any(part.lower() in _OUTPUT_DIRS for part in path.parts[:-1]):
+            continue
+        budget = min(remaining, _FILE_CHARS)
+        if budget <= len(_TRUNCATED):
+            break
+        with path.open(encoding="utf-8-sig", errors="replace") as src:
+            content = src.read(budget + 1)
+        if "\0" in content or _ANSWER.search(content) or (not allow_reference_mzn and _MZN_SOURCE.search(content)):
+            continue
+        if len(content) > budget:
+            content = content[:budget - len(_TRUNCATED)] + _TRUNCATED
+        result[str(path)] = content
+        remaining -= len(content)
+    return result

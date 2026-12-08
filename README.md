@@ -5,6 +5,8 @@
 The framework does not replace an optimization solver. Instead, it asks an LLM to propose an equivalent (reformulated) model and verifies the resulting solution in the original model.
 Currently, modeling languages AMPL and MiniZinc are supported; other formats can be extended using this framework.
 
+This fork also provides a pure-integer MIPLIB experiment. It compares native MIP, a direct linear MiniZinc translation, and an LLM-generated CP model using the OR-Tools CP-SAT backend. Run `python -m mip_to_cp --help` or follow the [MIP → CP experiment guide (中文)](docs/mip-to-cp.md).
+
 ## 1. Core capabilities
 
 - **Automated reformulation:** Applies general-purpose or problem-specific presolve, cutting-plane techniques through an LLM.

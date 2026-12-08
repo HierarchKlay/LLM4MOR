@@ -1,0 +1,1 @@
+A service desk needs one contractor for one shift. Each of A, B and C can cover the entire shift. Select exactly one contractor and minimize the fixed booking cost. A and B have the same price and are interchangeable for this shift. Report the three booking indicators in A, B, C order.
