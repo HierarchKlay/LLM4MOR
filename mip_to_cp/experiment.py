@@ -18,6 +18,8 @@ from .lookup import lookup
 from .mip_baseline import solve_mip
 from .mps import read_mps, UnsupportedModel
 from .runner import solve
+from .performance import annotate_performance
+from .protocol import file_hash, frozen_candidate, protocol
 
 
 def save_json(path, data):
@@ -29,14 +31,6 @@ def save_json(path, data):
 def fresh_directory(path):
     # A run owns its output. Never mix artifacts from overlapping attempts or jobs.
     path.mkdir(parents=True, exist_ok=False)
-
-
-def _hash(path):
-    digest = hashlib.sha256()
-    with path.open('rb') as stream:
-        for block in iter(lambda: stream.read(1 << 20), b''):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def verify_run(run, model, source, directory, checker, native=False):
@@ -116,12 +110,13 @@ def compare(candidate, baselines, sense):
     return None
 
 
-def experiment(source: Path, output: Path, options, *, evidence: dict, client=None, reference=None):
+def experiment(source: Path, output: Path, options, *, evidence: dict, client=None, reference=None, replay_dir=None):
     started = time.monotonic()
     fresh_directory(output)
     groups = {}
     report = dict(instance=source.name.removesuffix('.gz').removesuffix('.mps'),
-                  source=str(source), source_sha256=_hash(source), groups=groups,
+                  source=str(source), source_sha256=file_hash(source), groups=groups,
+                  protocol=protocol(options),
                   evidence=[{'source': k, 'available_chars': len(v),
                              'available_sha256': hashlib.sha256(v.encode()).hexdigest()}
                             for k, v in evidence.items()],
@@ -132,34 +127,50 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
         save_json(output / 'report.json', report)
         return report
 
+    read_start = time.monotonic()
     try:
         model = read_mps(source)
     except UnsupportedModel as exc:
         report['diagnostic'] = str(exc)
         return finish('UNSUPPORTED')
     report['matrix'] = model.describe()
-    report['read_seconds'] = round(time.monotonic() - started, 6)
-    parameters = dict(minizinc=options.minizinc, solver='cp-sat', seconds=options.seconds, workers=options.workers)
-    if not options.no_native:
-        native = output / 'A-native'
-        native.mkdir()
-        run = solve_mip(source, native, seconds=options.seconds, workers=options.workers)
-        run['solve_seconds'] = run['seconds']
-        verify_run(run, model, source, native, options.checker, native=True)
-        groups['A'] = run
-
+    report['read_seconds'] = round(time.monotonic() - read_start, 6)
+    parameters = dict(minizinc=options.minizinc, solver='cp-sat', seconds=options.seconds, workers=options.workers,
+                      seed=options.seed, cp_search=options.cp_search)
     linear = output / 'B-linear'
     begin = time.monotonic()
     model.write_linear(linear)
     report['translation_seconds'] = round(time.monotonic() - begin, 6)
+    report['dzn_sha256'] = file_hash(linear / 'instance.dzn')
+    baseline_model_hash = file_hash(linear / 'model.mzn')
+    frozen = None
+    if replay_dir is not None:
+        try:
+            frozen, report['replay'] = frozen_candidate(replay_dir, report['source_sha256'], linear)
+            frozen = validate_candidate(frozen, sense=model.sense)
+        except (OSError, ValueError) as exc:
+            report['diagnostic'] = f'Cannot replay archived candidate: {exc}'
+            return finish('ERROR')
+        report['input_mode'] = report['replay']['input_mode']
+        report['evidence'] = report['replay']['generation_evidence']
+    if not options.no_native:
+        native = output / 'A-native'
+        native.mkdir()
+        run = solve_mip(source, native, seconds=options.seconds, workers=options.workers, seed=options.seed)
+        verify_run(run, model, source, native, options.checker, native=True)
+        groups['A'] = run
+
     baseline = solve(linear, **parameters)
+    baseline['model_sha256'] = baseline_model_hash
+    if (linear / 'model.fzn').is_file():
+        baseline['fzn_sha256'] = file_hash(linear / 'model.fzn')
     verify_run(baseline, model, source, linear, options.checker)
     disagreement = compare(baseline, groups, model.sense)
     if disagreement:
         baseline['contradiction'] = disagreement
     groups['B'] = baseline
 
-    if client is not None or options.candidate:
+    if client is not None or options.candidate or frozen is not None:
         candidate_start = time.monotonic()
         target = output / 'C-structured'
         target.mkdir()
@@ -170,24 +181,32 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
         for number in range(1, (options.repairs if client else 0) + 2):
             begin = time.monotonic()
             run = {'status': 'ERROR', 'verification': 'NO_SOLUTION', 'diagnostic': '', 'original_objective': None}
+            generation = 0.0
+            preparing_candidate = True
             try:
                 if client is not None:
                     metadata = generate(target, client=client, summary=report['matrix'], evidence=evidence,
                                         feedback=feedback, lookup=lambda query: lookup(model, query))
+                    generation = round(time.monotonic() - begin, 6)
                 else:
-                    candidate = validate_candidate(json.loads(options.candidate.read_text(encoding='utf-8')),
-                                                   sense=model.sense)
+                    candidate = frozen if frozen is not None else validate_candidate(
+                        json.loads(options.candidate.read_text(encoding='utf-8')), sense=model.sense)
                     (target / 'model.mzn').write_text(candidate['model'], encoding='utf-8')
                     metadata = {key: candidate[key] for key in ('kind', 'justification')}
-                generation = round(time.monotonic() - begin, 6)
+                preparation = round(time.monotonic() - begin, 6)
+                preparing_candidate = False
                 # Keep each solver transcript and assignment with the exact model used.
                 trial = target / f'run-{number:03d}'
                 trial.mkdir()
                 shutil.copyfile(target / 'model.mzn', trial / 'model.mzn')
                 shutil.copyfile(target / 'instance.dzn', trial / 'instance.dzn')
                 run = solve(trial, **parameters)
-                run.update(metadata, generation_seconds=generation, directory=str(trial.relative_to(output)),
-                           model_changed=_hash(trial / 'model.mzn') != _hash(linear / 'model.mzn'))
+                model_hash = file_hash(trial / 'model.mzn')
+                run.update(metadata, generation_seconds=generation, candidate_preparation_seconds=preparation,
+                           directory=str(trial.relative_to(output)), model_sha256=model_hash,
+                           model_changed=model_hash != baseline_model_hash)
+                if (trial / 'model.fzn').is_file():
+                    run['fzn_sha256'] = file_hash(trial / 'model.fzn')
                 verify_run(run, model, source, trial, options.checker)
                 conflict = compare(run, groups, model.sense)
                 if conflict:
@@ -202,12 +221,15 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
                 else:
                     feedback = None
             except (OSError, ValueError, LLMRequestError) as exc:
-                run.update(diagnostic=str(exc), generation_seconds=round(time.monotonic() - begin, 6))
+                if client is not None and preparing_candidate:
+                    generation = round(time.monotonic() - begin, 6)
+                run.update(status='ERROR', diagnostic=str(exc), generation_seconds=generation)
                 feedback = str(exc)
             attempts.append(run)
             if not feedback:
                 break
-        report['candidate_source'] = 'live_llm' if client is not None else 'supplied_candidate'
+        report['candidate_source'] = ('frozen_run' if frozen is not None else
+                                      'live_llm' if client is not None else 'supplied_candidate')
         report['llm_model'] = getattr(client, 'model', None)
         report['attempts'] = attempts
         for attempt in attempts:
@@ -223,6 +245,9 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
         report['reference'] = reference
         for run in groups.values():
             run['reference_comparison'] = compare_reference(run, reference, model.sense)
+    for key, run in groups.items():
+        annotate_performance(run, objective_scale=1 if key == 'A' else model.objective_scale,
+                             limit_seconds=options.seconds, checkpoints=options.checkpoints, sense=model.sense)
     for run in groups.values():
         if (run['verification'] == 'FAIL' or run.get('contradiction') or
             run.get('audit', {}).get('status') == 'FAIL' or

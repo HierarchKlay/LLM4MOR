@@ -58,7 +58,7 @@ def _violation_model(source, model):
 
 
 def audit(model, directory: Path, *, kind: str, limit: int, minizinc: str, solver: str,
-          seconds: float, workers: int) -> dict:
+          seconds: float, workers: int, seed: int = 0, cp_search: str = 'free') -> dict:
     start = time.monotonic()
     deadline = start + seconds
     report = dict(status='INCONCLUSIVE', diagnostic='', scope=_SCOPE, kind=kind,
@@ -103,7 +103,7 @@ def audit(model, directory: Path, *, kind: str, limit: int, minizinc: str, solve
                 if remaining <= 0:
                     return dict(status='UNKNOWN', values=None, diagnostic='Audit wall time limit reached')
                 return solve(pin, minizinc=minizinc, solver=solver, seconds=remaining,
-                             workers=workers, deadline=deadline)
+                             workers=workers, deadline=deadline, seed=seed, cp_search=cp_search)
 
             violation = run_probe(_violation_model(candidate, model))
             report['violation_status'] = violation['status']

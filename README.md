@@ -5,7 +5,7 @@
 The framework does not replace an optimization solver. Instead, it asks an LLM to propose an equivalent (reformulated) model and verifies the resulting solution in the original model.
 Currently, modeling languages AMPL and MiniZinc are supported; other formats can be extended using this framework.
 
-This fork also provides a pure-integer MIPLIB experiment. It compares native MIP, a direct linear MiniZinc translation, and an LLM-generated CP model using the OR-Tools CP-SAT backend. Run `python -m mip_to_cp --help` or follow the [MIP → CP experiment guide (中文)](docs/mip-to-cp.md).
+This fork also provides a pure-integer MIPLIB benchmark. Its `run` and `batch` commands compare native HiGHS, a direct linear MiniZinc translation, and an LLM reformulation on OR-Tools CP-SAT. The benchmark records the worker cap, seed, search settings, wall-time budget and fixed-time results. Replay a saved candidate to compare search settings or seeds on the same formulation. See the [MIP → CP experiment guide (中文)](docs/mip-to-cp.md).
 
 ## 1. Core capabilities
 
@@ -19,7 +19,7 @@ This fork also provides a pure-integer MIPLIB experiment. It compares native MIP
 
 ## 3. Results
 We test the framework with LLM GPT-6 Astra and solver Gurobi, on [models](https://miplib.zib.de/downloads/models.zip) downloaded from MIPLIB 2017.
-The results can be found in `results/results.tar.gz` in this repository.
+The 646 historical solver result records in `results/results.tar.gz` specify Gurobi, one thread, seed 1, a 3,600-second limit and a relative MIP gap of zero. They belong to the original reformulation study. The HiGHS/CP-SAT benchmark writes new reports for its own inputs and timing protocol.
 
 ## 4. Run with your own models
 

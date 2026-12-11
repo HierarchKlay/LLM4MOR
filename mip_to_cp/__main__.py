@@ -7,6 +7,7 @@ import math
 import os
 import sys
 from collections import Counter
+from itertools import combinations
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -14,6 +15,7 @@ from llm_client import LLMClient
 from .attachments import archive_evidence
 from .catalog import catalog_rows, load_evidence
 from .experiment import experiment, fresh_directory, save_json
+from .performance import summarize_performance
 from .reference import read_references
 
 
@@ -41,11 +43,18 @@ def interface():
         sub.add_argument('--checker', default=os.environ.get('MIPLIB_SOLCHECKER'), help='MIPLIB solchecker executable')
         sub.add_argument('--minizinc', default=os.environ.get('LLM4MOR_MINIZINC', 'minizinc'))
         sub.add_argument('--seconds', type=float, default=60, help='time per solver run and separate audit budget')
-        sub.add_argument('--workers', type=int, default=1)
+        sub.add_argument('--workers', type=int, default=1, help='threads requested per solver run')
+        sub.add_argument('--seed', type=int, default=0, help='native random seed for each backend')
+        sub.add_argument('--cp-search', choices=('free', 'default'), default='free',
+                         help='free lets CP-SAT select its search; default leaves the MiniZinc backend policy in place')
+        sub.add_argument('--checkpoints', type=float, nargs='+', metavar='SECONDS',
+                         help='fixed wall-time cutoffs; the full time limit is always included')
         sub.add_argument('--no-native', action='store_true', help='omit the original HiGHS baseline')
         group = sub.add_mutually_exclusive_group()
         if sub is run:
             group.add_argument('--candidate', type=Path, help='supplied JSON {kind, justification, model}')
+        group.add_argument('--replay-from', type=Path, metavar='RUN_DIR',
+                           help='reuse the frozen candidate from a prior run (batch: previous batch root)')
         group.add_argument('--live', action='store_true', help='request group C from the configured LLM')
         sub.add_argument('--base-url', default=os.environ.get('LLM_BASE_URL'))
         sub.add_argument('--llm-model', default=os.environ.get('LLM_MODEL'))
@@ -77,21 +86,30 @@ def inputs(row, files, args):
 def summary(row, report):
     result = {'instance': row['instance'], 'tier': row['tier'], 'status': report['status']}
     result['input_mode'] = report['input_mode']
+    result['protocol'] = report.get('protocol')
     result['available_sources'] = [e['source'] for e in report['evidence']]
+    for field in ('read_seconds', 'translation_seconds', 'candidate_source', 'candidate_total_seconds',
+                  'candidate_generation_seconds', 'elapsed_seconds'):
+        if field in report:
+            result[field] = report[field]
+    if 'replay' in report:
+        result['prior_generation_seconds'] = report['replay'].get('generation_seconds')
+    group_fields = ('status', 'verification', 'original_objective', 'original_bound', 'kind',
+                    'seconds', 'input_seconds', 'read_model_seconds', 'solve_seconds', 'flatten_seconds',
+                    'generation_seconds', 'verification_seconds', 'first_solution_seconds', 'performance')
     for group, run in report['groups'].items():
-        result[group] = {k: run.get(k) for k in ('status', 'verification', 'original_objective', 'original_bound',
-                                                  'seconds', 'solve_seconds', 'flatten_seconds', 'generation_seconds', 'kind') if k in run}
-    if 'C' in result:
-        result['candidate_total_seconds'] = report['candidate_total_seconds']
-        b, c = result['B'], result['C']
-        if (report['status'] == 'COMPLETED' and b['status'] == c['status'] == 'OPTIMAL'
-                and b['verification'] == c['verification'] == 'PASS'
-                and b['original_objective'] == c['original_objective'] and c['seconds'] > 0):
-            result['B_over_C_wall_time'] = b['seconds'] / c['seconds']
+        result[group] = {key: run[key] for key in group_fields if key in run}
+    for left, right in combinations(('A', 'B', 'C'), 2):
+        a, b = result.get(left, {}), result.get(right, {})
+        if not all(r.get('verification') == 'PASS' and r.get('performance', {}).get('checkpoints')
+                   and r['performance']['checkpoints'][-1]['proof_status'] == 'OPTIMAL' for r in (a, b)):
+            continue
+        if a['original_objective'] == b['original_objective'] and b['seconds'] > 0:
+            result[f'{left}_over_{right}_wall_time'] = a['seconds'] / b['seconds']
     return result
 
 
-def write_batch(output, results, scope):
+def write_batch(output, results, scope, checkpoints=None):
     cases = Counter(r['status'] for r in results)
     kinds = {}
     for row in results:
@@ -102,7 +120,11 @@ def write_batch(output, results, scope):
             counts['verified_incumbents'] += int(candidate['verification'] == 'PASS')
             counts['validation_failed'] += int(row['status'] == 'VALIDATION_FAILED')
             counts['matched_optimal_pairs'] += int('B_over_C_wall_time' in row)
-    save_json(output / 'batch.json', {'scope': scope, 'outcomes': dict(cases), 'by_claim': kinds, 'cases': results})
+    by_claim = {kind: summarize_performance(
+        [r for r in results if r.get('C', {}).get('kind') == kind], checkpoints=checkpoints) for kind in kinds}
+    save_json(output / 'batch.json', {'scope': scope, 'outcomes': dict(cases), 'by_claim': kinds,
+                                     'performance': summarize_performance(results, checkpoints=checkpoints),
+                                     'performance_by_claim': by_claim, 'cases': results})
 
 
 def execute(args):
@@ -117,6 +139,16 @@ def execute(args):
     if (args.workers < 1 or not math.isfinite(args.seconds) or args.seconds <= 0 or args.repairs < 0
             or args.audit_limit < 0 or not math.isfinite(args.llm_timeout) or args.llm_timeout <= 0):
         raise ValueError('Invalid worker count, time limit, audit limit or repair count')
+    if not 0 <= args.seed <= 2147483647:
+        raise ValueError('--seed must be between 0 and 2147483647')
+    checkpoints = args.checkpoints
+    if checkpoints is None:
+        checkpoints = [t for t in (60, 300, 600) if t <= args.seconds]
+    if any(not math.isfinite(t) or not 0 < t <= args.seconds for t in checkpoints):
+        raise ValueError('--checkpoints must be positive, finite and within --seconds')
+    args.checkpoints = sorted(set([*checkpoints, args.seconds]))
+    if args.replay_from and not args.replay_from.is_dir():
+        raise ValueError('--replay-from needs an existing run or batch directory')
     if args.models_zip and (not args.index or not args.models_zip.is_file()):
         raise ValueError('--models-zip needs an existing models.zip and an index')
     client = None
@@ -134,7 +166,8 @@ def execute(args):
             if not row:
                 raise ValueError(f'{name} is absent from the selected pure-integer index')
         evidence = inputs(row, args.evidence, args)
-        report = experiment(args.mps, args.output, args, evidence=evidence, client=client, reference=references.get(name))
+        report = experiment(args.mps, args.output, args, evidence=evidence, client=client,
+                            reference=references.get(name), replay_dir=args.replay_from)
         print(f"{name}: {report['status']}  {args.output / 'report.json'}")
         return int(report['status'] in ('ERROR', 'VALIDATION_FAILED', 'PARTIAL'))
 
@@ -166,12 +199,13 @@ def execute(args):
                     files = sorted(p for p in (args.evidence_dir / name).rglob('*') if p.is_file())
                 evidence = inputs(row, files, args)
                 report = experiment(paths[name], args.output / name, args, evidence=evidence, client=client,
-                                    reference=references.get(name))
+                                    reference=references.get(name),
+                                    replay_dir=args.replay_from / name if args.replay_from else None)
                 record = summary(row, report)
         except (ValueError, OSError, BadZipFile) as exc:
             record.update(status='ERROR', diagnostic=str(exc))
         results.append(record)
-        write_batch(args.output, results, args.scope)
+        write_batch(args.output, results, args.scope, args.checkpoints)
         print(f"{name}: {record['status']}", flush=True)
     return int(any(r['status'] in ('ERROR', 'VALIDATION_FAILED', 'PARTIAL', 'MISSING_INPUT') for r in results))
 
