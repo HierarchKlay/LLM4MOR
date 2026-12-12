@@ -1,9 +1,11 @@
+import gzip
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from mip_to_cp.generate import DATA_PREVIEW, QUERY_LIMIT, generate, validate_candidate
+from mip_to_cp.generate import (DATA_PREVIEW, EVIDENCE_LIMIT, QUERY_LIMIT, SUMMARY_LIMIT,
+                                generate, matrix_evidence, validate_candidate)
 
 
 BASE = """int: n; array[1..n] of var 0..1: x;
@@ -54,6 +56,57 @@ class GenerateTests(unittest.TestCase):
         self.assertEqual(task["instance_data"]["coverage"], "complete")
         self.assertEqual(json.loads((attempt / "classification.json").read_text()), result)
         self.assertTrue((self.directory / "llm/attempt-001/reply.txt").exists())
+
+    def test_optimum_default_and_mapping_carried_into_repair(self):
+        reply = {"mapping": "x is the original vector; any auxiliary values are ignored.",
+                 "justification": "All constraints are retained.", "model": BASE}
+        result = self.run_model([json.dumps(reply)])
+        self.assertEqual(result["kind"], "optimality_only")
+        self.assertEqual(result["mapping"], reply["mapping"])
+        self.run_model([answer()], feedback="Check the projection.")
+        prompt = self.directory / "llm/attempt-002/prompt.json"
+        messages = json.loads(prompt.read_text())
+        repair = json.loads(messages[1]["content"])["repair"]
+        self.assertIn(reply["mapping"], repair["previous_claim_and_mapping"])
+        self.assertIn("all_different_except_0", messages[0]["content"])
+        with self.assertRaisesRegex(ValueError, "mapping"):
+            validate_candidate(dict(reply, mapping=[]))
+
+    def test_matrix_excerpts_are_bounded_and_skip_solutions_and_paths(self):
+        source = self.directory / "input.mps.gz"
+        source.write_bytes(gzip.compress(b"* optimal objective: 901234\nROWS\n E choose\nCOLUMNS\n"
+                                         b" x choose 1 $ solution: 901234\nENDATA\n"))
+        fzn = self.directory / "model.fzn"
+        fzn.write_text("% Command line invocation: /home/private/tool\n"
+                       + "array [1..10000] of int: a = [" + "1," * 10000 + "2];\n"
+                       + "constraint int_lin_le(a,x,1);\nsolve minimize objective;\n")
+        (self.directory / "solver.jsonl").write_text('{"objective": 901234}')
+        self.assertEqual(matrix_evidence(source, self.directory, "summary"), {})
+        samples = matrix_evidence(source, self.directory, "both")
+        self.assertEqual(set(samples), {"original.mps", "B-linear/model.fzn"})
+        self.assertIn("choose", samples["original.mps"])
+        self.assertIn("int_lin_le", samples["B-linear/model.fzn"])
+        self.assertNotIn("/home/private", str(samples))
+        self.assertNotIn("901234", str(samples))
+        self.assertLess(len(str(samples)), 1500)
+        fzn.unlink()
+        self.assertEqual(matrix_evidence(source, self.directory, "fzn"), {})
+        source.write_bytes(gzip.compress(b"ROWS\n E row\nCOLUMNS\n solution: 901234\n"))
+        self.assertEqual(matrix_evidence(source, self.directory, "mps"), {})
+
+    def test_large_matrix_uses_structural_examples_and_redistributes_evidence(self):
+        self.data.write_bytes(b"0" * (DATA_PREVIEW + 1))
+        summary = {"row_examples": [{"index": i, "columns": [1, 2]} for i in range(1000)]}
+        attachments = {"description": "short", "model.mod": "M" * 12000, "data.dat": "T" * 7685}
+        generate(self.directory, client=ScriptedClient([answer()]), summary=summary, evidence=attachments)
+        log = self.directory / "llm/attempt-001/prompt.json"
+        task = json.loads(json.loads(log.read_text())[1]["content"])
+        self.assertNotIn("prefix", task["instance_data"])
+        self.assertTrue(task["summary"]["truncated"])
+        self.assertLessEqual(len(json.dumps(task["summary"])), SUMMARY_LIMIT)
+        files = task["supplemental_evidence"]["files"]
+        self.assertLessEqual(sum(len(f["text"]) for f in files), EVIDENCE_LIMIT)
+        self.assertEqual(files[1]["text"], attachments["model.mod"])
 
     def test_reject_invalid_claim_and_do_not_publish_partial_model(self):
         for reply in [answer("unclassified"), answer(justification=""), '{"kind":', "null",

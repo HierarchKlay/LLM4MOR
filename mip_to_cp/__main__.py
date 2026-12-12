@@ -12,16 +12,18 @@ from pathlib import Path
 from zipfile import BadZipFile
 
 from llm_client import LLMClient
-from .attachments import archive_evidence
-from .catalog import catalog_rows, load_evidence
+from .attachments import archive_evidence, extracted_evidence
+from .catalog import catalog_rows, load_evidence, select_rows
 from .experiment import experiment, fresh_directory, save_json
-from .performance import summarize_performance
+from .performance import summarize_performance, summarize_primary
 from .reference import read_references
 
 
 def interface():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
+    web = commands.add_parser('web', help='serve the local experiment dashboard')
+    web.add_argument('--port', type=int, default=8765)
     catalog = commands.add_parser('catalog', help='list pure-integer cases in input-priority order (JSONL)')
     catalog.add_argument('index', type=Path)
     run = commands.add_parser('run', help='run A/B and optionally C on one MPS')
@@ -34,21 +36,30 @@ def interface():
     batch.add_argument('--evidence-dir', type=Path, help='supplemental files under <dir>/<instance>/')
     for sub in (catalog, batch):
         sub.add_argument('--scope', choices=['benchmark', 'collection'], default='benchmark')
+        sub.add_argument('--tiers', nargs='+', action='extend', metavar='TIER',
+                         help='one or more broad or detailed tiers, for example P1 P2a')
+        sub.add_argument('--names', nargs='+', action='extend', metavar='INSTANCE',
+                         help='ordered selection of instance names within the scope and tiers')
         sub.add_argument('--limit', type=int, help='first N cases in priority order')
     for sub in (run, batch):
         sub.add_argument('--output', type=Path, required=True, help='new run directory')
-        sub.add_argument('--models-zip', type=Path, help='original local MIPLIB models.zip, matched by index')
+        models = sub.add_mutually_exclusive_group()
+        models.add_argument('--models-dir', type=Path, help='extracted MIPLIB models directory')
+        models.add_argument('--models-zip', type=Path, help='original local MIPLIB models.zip, matched by index')
         sub.add_argument('--allow-reference-mzn', action='store_true', help='explicit expert-model-assisted run')
         sub.add_argument('--solu', type=Path, help='MIPLIB reference objectives, for evaluation only')
         sub.add_argument('--checker', default=os.environ.get('MIPLIB_SOLCHECKER'), help='MIPLIB solchecker executable')
         sub.add_argument('--minizinc', default=os.environ.get('LLM4MOR_MINIZINC', 'minizinc'))
-        sub.add_argument('--seconds', type=float, default=60, help='time per solver run and separate audit budget')
+        sub.add_argument('--seconds', type=float, default=600, help='wall seconds per solver run and separate audit budget (default: 600)')
         sub.add_argument('--workers', type=int, default=1, help='threads requested per solver run')
         sub.add_argument('--seed', type=int, default=0, help='native random seed for each backend')
         sub.add_argument('--cp-search', choices=('free', 'default'), default='free',
                          help='free lets CP-SAT select its search; default leaves the MiniZinc backend policy in place')
         sub.add_argument('--checkpoints', type=float, nargs='+', metavar='SECONDS',
                          help='fixed wall-time cutoffs; the full time limit is always included')
+        sub.add_argument('--skip-linear', action='store_true', help='compare A/C without solving diagnostic B')
+        sub.add_argument('--matrix-context', default='summary', choices=('summary', 'mps', 'fzn', 'both'),
+                         help='optionally supplement live structured context with bounded excerpts')
         sub.add_argument('--no-native', action='store_true', help='omit the original HiGHS baseline')
         group = sub.add_mutually_exclusive_group()
         if sub is run:
@@ -80,12 +91,19 @@ def inputs(row, files, args):
     evidence.update(load_evidence(files, allow_reference_mzn=args.allow_reference_mzn))
     if row and args.models_zip:
         evidence.update(archive_evidence(args.models_zip, row, allow_reference_mzn=args.allow_reference_mzn))
+    if row and args.models_dir:
+        evidence.update(extracted_evidence(args.models_dir, row, allow_reference_mzn=args.allow_reference_mzn))
     return evidence
 
 
 def summary(row, report):
     result = {'instance': row['instance'], 'tier': row['tier'], 'status': report['status']}
     result['input_mode'] = report['input_mode']
+    result['subtier'] = row.get('subtier', row['tier'])
+    if 'primary_comparison' in report:
+        result['primary_comparison'] = report['primary_comparison']
+    if 'diagnostic' in report:
+        result['diagnostic'] = report['diagnostic']
     result['protocol'] = report.get('protocol')
     result['available_sources'] = [e['source'] for e in report['evidence']]
     for field in ('read_seconds', 'translation_seconds', 'candidate_source', 'candidate_total_seconds',
@@ -94,7 +112,7 @@ def summary(row, report):
             result[field] = report[field]
     if 'replay' in report:
         result['prior_generation_seconds'] = report['replay'].get('generation_seconds')
-    group_fields = ('status', 'verification', 'original_objective', 'original_bound', 'kind',
+    group_fields = ('status', 'verification', 'original_objective', 'original_bound', 'kind', 'model_changed',
                     'seconds', 'input_seconds', 'read_model_seconds', 'solve_seconds', 'flatten_seconds',
                     'generation_seconds', 'verification_seconds', 'first_solution_seconds', 'performance')
     for group, run in report['groups'].items():
@@ -120,18 +138,29 @@ def write_batch(output, results, scope, checkpoints=None):
             counts['verified_incumbents'] += int(candidate['verification'] == 'PASS')
             counts['validation_failed'] += int(row['status'] == 'VALIDATION_FAILED')
             counts['matched_optimal_pairs'] += int('B_over_C_wall_time' in row)
+            counts['matched_A_C_optimal_pairs'] += int('A_over_C_wall_time' in row)
     by_claim = {kind: summarize_performance(
         [r for r in results if r.get('C', {}).get('kind') == kind], checkpoints=checkpoints) for kind in kinds}
-    save_json(output / 'batch.json', {'scope': scope, 'outcomes': dict(cases), 'by_claim': kinds,
-                                     'performance': summarize_performance(results, checkpoints=checkpoints),
-                                     'performance_by_claim': by_claim, 'cases': results})
+    save_json(output / 'batch.json', {
+        'scope': scope, 'primary_comparison': summarize_primary(results),
+        'outcomes': dict(cases), 'by_claim': kinds,
+        'performance': summarize_performance(results, checkpoints=checkpoints),
+        'performance_by_claim': by_claim, 'cases': results,
+    })
 
 
 def execute(args):
+    if args.command == 'web':
+        if not 1 <= args.port <= 65535:
+            raise ValueError('--port must be between 1 and 65535')
+        from .web import serve
+        return serve(port=args.port)
     if args.command in ('catalog', 'batch'):
         if args.limit is not None and args.limit < 1:
             raise ValueError('--limit must be positive')
-        rows = catalog_rows(args.index, args.scope)[:args.limit]
+        rows = select_rows(args.index, args.scope, tiers=args.tiers, names=args.names, limit=args.limit)
+        if args.command == 'batch' and not rows:
+            raise ValueError('No eligible cases match the selection')
         if args.command == 'catalog':
             for row in rows:
                 print(json.dumps(row, ensure_ascii=False))
@@ -149,6 +178,14 @@ def execute(args):
     args.checkpoints = sorted(set([*checkpoints, args.seconds]))
     if args.replay_from and not args.replay_from.is_dir():
         raise ValueError('--replay-from needs an existing run or batch directory')
+    if args.skip_linear and (args.no_native or not (args.live or args.replay_from or getattr(args, 'candidate', None))):
+        raise ValueError('--skip-linear requires group A and a live, replayed or supplied group C')
+    if args.matrix_context != 'summary' and not args.live:
+        raise ValueError('--matrix-context requires --live')
+    if args.matrix_context in ('fzn', 'both') and args.skip_linear:
+        raise ValueError('FlatZinc context needs diagnostic group B')
+    if args.models_dir and (not args.index or not args.models_dir.is_dir()):
+        raise ValueError('--models-dir needs the extracted directory and an index')
     if args.models_zip and (not args.index or not args.models_zip.is_file()):
         raise ValueError('--models-zip needs an existing models.zip and an index')
     client = None
@@ -169,6 +206,8 @@ def execute(args):
         report = experiment(args.mps, args.output, args, evidence=evidence, client=client,
                             reference=references.get(name), replay_dir=args.replay_from)
         print(f"{name}: {report['status']}  {args.output / 'report.json'}")
+        if report.get('diagnostic'):
+            print(report['diagnostic'], file=sys.stderr)
         return int(report['status'] in ('ERROR', 'VALIDATION_FAILED', 'PARTIAL'))
 
     args.candidate = None
@@ -187,7 +226,7 @@ def execute(args):
     results = []
     for row in rows:
         name = row['instance']
-        record = {'instance': name, 'tier': row['tier']}
+        record = {'instance': name, 'tier': row['tier'], 'subtier': row['subtier']}
         try:
             if Path(name).name != name or name in ('.', '..'):
                 raise ValueError('Invalid instance name in catalog')

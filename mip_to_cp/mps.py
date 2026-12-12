@@ -40,6 +40,49 @@ class Row:
     terms: tuple[tuple[int, Fraction], ...]
 
 
+def _families(names, row_start=None):
+    """Heuristic prefixes for retrieval only. A prefix never certifies a row pattern."""
+    groups = {}
+    for ordinal, name in enumerate(names, 1):
+        # Keep the '3' in c3(section,day), but group generated names like R001.
+        stem = re.split(r"[\[(\{]", name, maxsplit=1)[0]
+        if stem == name and name[-1].isdigit():
+            stem = name.rstrip("0123456789_.-")
+        prefix = (stem or name)[:60]
+        group = groups.get(prefix)
+        if group is None:
+            # Bound memory even when every MPS identifier is unstructured.
+            if len(groups) == 1024:
+                continue
+            group = groups[prefix] = dict(prefix=prefix, count=0, first_id=ordinal)
+        group["count"] += 1
+        group["last_id"] = ordinal
+        if row_start is not None:
+            terms = row_start[ordinal] - row_start[ordinal - 1]
+            if terms:
+                group.setdefault("example_id", ordinal)
+            group["nonempty_count"] = group.get("nonempty_count", 0) + int(terms > 0)
+    return sorted(groups.values(), key=lambda group: -group["count"])[:32]
+
+
+def _spread(size, count):
+    """At most count indices, including the endpoints of a nontrivial interval."""
+    sample_size = min(size, count)
+    return [j * (size - 1) // max(1, sample_size - 1) for j in range(sample_size)]
+
+
+def _sample_indices(size, families):
+    """Start with one representative per family and use spare slots across the matrix."""
+    count = min(12, size)
+    indices = [group.get("example_id", group["first_id"]) - 1 for group in families[:count]]
+    for index in _spread(size, count):
+        if len(indices) == count:
+            break
+        if index not in indices:
+            indices.append(index)
+    return indices
+
+
 @dataclass(frozen=True)
 class Model:
     names: list[str]
@@ -66,22 +109,41 @@ class Model:
         return self.constant + sum(c * v for c, v in zip(self.costs, values))
 
     def describe(self) -> dict:
+        """Bounded structural summary with sparse examples in the canonical DZN units."""
         data = self._data
+        columns = _families(self.names)
+        rows = _families((row.name for row in self.rows), data["row_start"])
         examples = []
-        for i, row in enumerate(self.rows[:6]):
+        for i in _sample_indices(len(self.rows), rows):
             begin = data["row_start"][i] - 1
             end = data["row_start"][i + 1] - 1
-            subset = slice(begin, min(end, begin + 6))
-            examples.append(dict(index=i + 1, name=row.name, lower=data["row_lo"][i],
-                                 upper=data["row_hi"][i], terms=end - begin,
-                                 columns=data["col"][subset], coefficients=data["coef"][subset]))
+            positions = [begin + j for j in _spread(end - begin, 6)]
+            ids = [data["col"][k] for k in positions]
+            examples.append(dict(index=i + 1, name=self.rows[i].name[:96], lower=data["row_lo"][i],
+                                 upper=data["row_hi"][i], terms=end - begin, columns=ids,
+                                 column_names=[self.names[j - 1][:48] for j in ids],
+                                 coefficients=[data["coef"][k] for k in positions]))
+        variables = [dict(index=j + 1, name=self.names[j][:96], lower=self.bounds[j][0],
+                          upper=self.bounds[j][1], cost=data["cost"][j])
+                     for j in _sample_indices(len(self.names), columns)]
+        nonzeros = 0
+        objective = []
+        costs_seen = set()
+        for j, cost in enumerate(data["cost"]):
+            if cost:
+                nonzeros += 1
+                if len(objective) < 12 and cost not in costs_seen:
+                    objective.append(dict(index=j + 1, name=self.names[j][:96], cost=cost))
+                    costs_seen.add(cost)
         return dict(sense=self.sense, n_variables=len(self.names), n_constraints=len(self.rows),
                     n_nonzeros=data["nnz"], n_binary=self.bounds.count((0, 1)),
                     objective_scale=self.objective_scale, derived_bound_count=self.derived_bound_count,
                     column_order="MPS COLUMNS first appearance, 1-based in MiniZinc",
-                    variable_examples=[dict(index=j + 1, name=name, lower=self.bounds[j][0],
-                                            upper=self.bounds[j][1]) for j, name in enumerate(self.names[:6])],
-                    row_examples=examples)
+                    family_coverage="Heuristic name prefixes, possibly noncontiguous. IDs are 1-based. "
+                                    "Only selected families and terms are shown. Names may be shortened.",
+                    row_families=rows, column_families=columns,
+                    objective_nonzeros=nonzeros, objective_offset=data["offset"],
+                    objective_examples=objective, variable_examples=variables, row_examples=examples)
 
     def write_linear(self, directory: Path) -> None:
         directory = Path(directory)

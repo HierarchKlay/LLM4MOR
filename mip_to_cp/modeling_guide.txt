@@ -1,0 +1,54 @@
+Expert guidance for a MIP-to-CP candidate
+
+Choose a representation that could help CP-SAT find good assignments or prove a
+bound. Look for interacting row families before changing individual sums.
+A spelling change from binary sum to count may leave presolve with essentially
+the same problem. Name the expected benefit and the extra channeling cost.
+
+Use source models and descriptions to hypothesize index sets. Verify the actual
+column domains, coefficients, row sides, exceptions, objective and other uses
+of those columns against the canonical data. If lookups are available, target
+the uncertain families and their intersections. A sample can suggest a pattern.
+Certify every replaced row with a complete check or retain it. If only part
+of a block matches, keep all remaining constraints, including boundary cases.
+
+Conditional transformations to consider:
+* Combine identical linear activities after canonicalizing signs and column
+  order by intersecting their intervals. Negating a row swaps and negates its
+  bounds. Complementing a binary term -b as (1-b)-1 shifts both bounds up by 1.
+* For distinct binary indicators with sum=1, use one choice over exactly the
+  allowed labels. With sum<=1 permit a separate idle label. Reconstruct each
+  indicator with bool2int(choice = label). Handle overlapping groups via a
+  common representation or channel all copies. Use all_different only if every
+  pair is forbidden from choosing the same real label. Allow repeated idle
+  labels via all_different_except_0 when 0 is reserved for idle.
+* For time-indexed schedules, first establish mandatory/optional presence,
+  durations, contiguity, legal starts, calendars, resource eligibility and
+  capacity at every time. For nonpreemptive tasks consider disjunctive for
+  exclusive resources or cumulative for additive usage with constant capacity.
+  Keep variable-capacity and setup constraints unless covered. A quota of p
+  occupied slots alone allows gaps. Never infer a contiguous interval from it.
+* For binary activation with a big M, derive the two branches by substitution
+  at 0 and 1. Preserve every remaining restriction on the inactive branch.
+  One implication alone does not imply its converse.
+* For flow or sequencing, distinguish path, cycle cover and single tour.
+  Unit in/out degree permits subtours. Use circuit only with a demonstrated
+  single-cycle requirement and correct node coverage. Use regular only when
+  transitions, initial state, allowed final states and horizon match.
+* Keep useful aggregate inequalities for linear propagation. Use tight proven
+  bounds, sparse index sets and shared expressions. Avoid enumerating huge
+  tuple sets or constructing a dense matrix from sparse rows.
+
+Prove the projection from every candidate solution to the full original vector,
+including costs, slack and auxiliary columns. Different assignments may map to
+the same vector. For a full feasible-set claim, show how any original solution
+extends. For an optimum-only claim, give a feasible representative of no worse
+objective for every eliminated case or an equivalent rigorous argument.
+Check permutations against domains, every side constraint and cost. Multiple
+symmetry cuts must jointly leave a representative. A dominance chain must
+terminate in the retained set. Never turn a soft penalty into a hard rule
+without a proof. If no safe reduction follows, retain the canonical formulation.
+
+On repair, trace the reported violation through the projection to the affected
+rows. Fix the encoding or restore those rows. Preserve the original objective,
+domains and output order. Do not use a reported solution as a target or hint.

@@ -13,12 +13,12 @@ from pathlib import Path
 from llm_client import LLMRequestError
 from .audit import audit
 from .checker import check_original, write_miplib_solution
-from .generate import generate, validate_candidate
+from .generate import generate, matrix_evidence, validate_candidate
 from .lookup import lookup
 from .mip_baseline import solve_mip
 from .mps import read_mps, UnsupportedModel
 from .runner import solve
-from .performance import annotate_performance
+from .performance import annotate_performance, primary_comparison
 from .protocol import file_hash, frozen_candidate, protocol
 
 
@@ -110,6 +110,24 @@ def compare(candidate, baselines, sense):
     return None
 
 
+def _evidence_metadata(evidence):
+    return [{'source': name, 'available_chars': len(text),
+             'available_sha256': hashlib.sha256(text.encode()).hexdigest()}
+            for name, text in evidence.items()]
+
+
+def _write_mapping(trial, model, run):
+    """Archive the executable MiniZinc projection and its original-column contract."""
+    projection = {
+        'implementation': 'model.mzn', 'model_sha256': run['model_sha256'],
+        'output': 'x', 'index_base': 1, 'original_columns': model.names,
+        'objective_scale': model.objective_scale, 'sense': model.sense,
+        'kind': run['kind'], 'mapping': run.get('mapping'), 'justification': run['justification'],
+    }
+    save_json(trial / 'mapping.json', projection)
+    run['mapping_file'] = 'mapping.json'
+
+
 def experiment(source: Path, output: Path, options, *, evidence: dict, client=None, reference=None, replay_dir=None):
     started = time.monotonic()
     fresh_directory(output)
@@ -117,9 +135,7 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
     report = dict(instance=source.name.removesuffix('.gz').removesuffix('.mps'),
                   source=str(source), source_sha256=file_hash(source), groups=groups,
                   protocol=protocol(options),
-                  evidence=[{'source': k, 'available_chars': len(v),
-                             'available_sha256': hashlib.sha256(v.encode()).hexdigest()}
-                            for k, v in evidence.items()],
+                  evidence=_evidence_metadata(evidence),
                   input_mode='reference_allowed' if options.allow_reference_mzn else 'blind',
                   workers=options.workers, limit_seconds=options.seconds)
     def finish(status):
@@ -127,6 +143,10 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
         save_json(output / 'report.json', report)
         return report
 
+    def stage(message):
+        print(f"{report['instance']} · {message}", flush=True)
+
+    stage('读取与转换 MPS')
     read_start = time.monotonic()
     try:
         model = read_mps(source)
@@ -154,21 +174,34 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
         report['input_mode'] = report['replay']['input_mode']
         report['evidence'] = report['replay']['generation_evidence']
     if not options.no_native:
+        stage('A · HiGHS 求解')
         native = output / 'A-native'
         native.mkdir()
         run = solve_mip(source, native, seconds=options.seconds, workers=options.workers, seed=options.seed)
         verify_run(run, model, source, native, options.checker, native=True)
         groups['A'] = run
 
-    baseline = solve(linear, **parameters)
-    baseline['model_sha256'] = baseline_model_hash
-    if (linear / 'model.fzn').is_file():
-        baseline['fzn_sha256'] = file_hash(linear / 'model.fzn')
-    verify_run(baseline, model, source, linear, options.checker)
-    disagreement = compare(baseline, groups, model.sense)
-    if disagreement:
-        baseline['contradiction'] = disagreement
-    groups['B'] = baseline
+    if not options.skip_linear:
+        stage('B · 线性 CP 求解')
+        baseline = solve(linear, **parameters)
+        baseline['model_sha256'] = baseline_model_hash
+        if (linear / 'model.fzn').is_file():
+            baseline['fzn_sha256'] = file_hash(linear / 'model.fzn')
+        verify_run(baseline, model, source, linear, options.checker)
+        disagreement = compare(baseline, groups, model.sense)
+        if disagreement:
+            baseline['contradiction'] = disagreement
+        groups['B'] = baseline
+
+    if client is not None and options.matrix_context != 'summary':
+        preview_started = time.monotonic()
+        extra = matrix_evidence(source, linear, options.matrix_context)
+        evidence = {**evidence, **extra}
+        report['evidence'] = _evidence_metadata(evidence)
+        report['matrix_excerpts'] = list(extra)
+        report['excerpt_seconds'] = time.monotonic() - preview_started
+        if 'B-linear/model.fzn' in extra:
+            report['fzn_preparation_seconds'] = baseline.get('flatten_seconds')
 
     if client is not None or options.candidate or frozen is not None:
         candidate_start = time.monotonic()
@@ -185,6 +218,7 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
             preparing_candidate = True
             try:
                 if client is not None:
+                    stage(f'C · LLM 第 {number} 轮' + ('修复' if feedback else '重构'))
                     metadata = generate(target, client=client, summary=report['matrix'], evidence=evidence,
                                         feedback=feedback, lookup=lambda query: lookup(model, query))
                     generation = round(time.monotonic() - begin, 6)
@@ -192,7 +226,7 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
                     candidate = frozen if frozen is not None else validate_candidate(
                         json.loads(options.candidate.read_text(encoding='utf-8')), sense=model.sense)
                     (target / 'model.mzn').write_text(candidate['model'], encoding='utf-8')
-                    metadata = {key: candidate[key] for key in ('kind', 'justification')}
+                    metadata = {key: candidate[key] for key in ('kind', 'justification', 'mapping') if key in candidate}
                 preparation = round(time.monotonic() - begin, 6)
                 preparing_candidate = False
                 # Keep each solver transcript and assignment with the exact model used.
@@ -200,6 +234,7 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
                 trial.mkdir()
                 shutil.copyfile(target / 'model.mzn', trial / 'model.mzn')
                 shutil.copyfile(target / 'instance.dzn', trial / 'instance.dzn')
+                stage(f'C · 第 {number} 轮 CP-SAT 求解')
                 run = solve(trial, **parameters)
                 model_hash = file_hash(trial / 'model.mzn')
                 run.update(metadata, generation_seconds=generation, candidate_preparation_seconds=preparation,
@@ -207,6 +242,9 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
                            model_changed=model_hash != baseline_model_hash)
                 if (trial / 'model.fzn').is_file():
                     run['fzn_sha256'] = file_hash(trial / 'model.fzn')
+                _write_mapping(trial, model, run)
+                if run.get('values') is not None:
+                    stage(f'C · 第 {number} 轮回验原始 MIP')
                 verify_run(run, model, source, trial, options.checker)
                 conflict = compare(run, groups, model.sense)
                 if conflict:
@@ -225,6 +263,11 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
                     generation = round(time.monotonic() - begin, 6)
                 run.update(status='ERROR', diagnostic=str(exc), generation_seconds=generation)
                 feedback = str(exc)
+            run['attempt'] = number
+            if feedback:
+                run['failure_reason'] = feedback[:4000]
+                run['repair_requested'] = bool(client and number <= options.repairs)
+                stage('C · 校验或生成失败，准备反馈' if run['repair_requested'] else 'C · 校验或生成失败')
             attempts.append(run)
             if not feedback:
                 break
@@ -248,6 +291,7 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
     for key, run in groups.items():
         annotate_performance(run, objective_scale=1 if key == 'A' else model.objective_scale,
                              limit_seconds=options.seconds, checkpoints=options.checkpoints, sense=model.sense)
+    report['primary_comparison'] = primary_comparison(report)
     for run in groups.values():
         if (run['verification'] == 'FAIL' or run.get('contradiction') or
             run.get('audit', {}).get('status') == 'FAIL' or

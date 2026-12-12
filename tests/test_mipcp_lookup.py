@@ -1,8 +1,9 @@
+import json
 import unittest
 from fractions import Fraction
 from types import SimpleNamespace
 
-from mip_to_cp.lookup import lookup
+from mip_to_cp.lookup import lookup, query_page
 from mip_to_cp.mps import Row
 
 
@@ -45,6 +46,16 @@ class MpsLookupTest(unittest.TestCase):
         self.assertEqual(incident_ids, list(range(1, 68)))
         self.assertEqual(entry["incidents"][-1], {"row_id": 67, "row_name": "even_66", "coefficient": "469"})
         self.assertIsNone(entry["next_offset"])
+
+    def test_small_prompt_page_preserves_both_query_cursors(self):
+        source = lookup(self.model, {"kind": "rows", "count": 12})
+        page = json.loads(query_page(source, 700))
+        self.assertEqual(page["next_start"], 2)
+        row = page["entries"][0]
+        self.assertEqual(row["next_offset"], len(row["terms"]))
+        self.assertGreater(len(row["terms"]), 0)
+        self.assertEqual(len(source["entries"]), 12)
+        self.assertEqual(len(source["entries"][0]["terms"]), 32)
 
     def test_no_match_or_out_of_range(self):
         for query in [{"kind": "rows", "match": "Even"}, {"kind": "columns", "start": 36}]:

@@ -1,6 +1,6 @@
 import unittest
 
-from mip_to_cp.performance import annotate_performance, summarize_performance
+from mip_to_cp.performance import annotate_performance, primary_comparison, summarize_performance, summarize_primary
 
 
 class PerformanceTests(unittest.TestCase):
@@ -88,6 +88,47 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(at['groups']['C']['solver_reported'], 1)
         for pair in at['pairs'].values():
             self.assertEqual(sum(pair.values()), 3)
+
+    def test_route_excludes_missing_costs_and_reports_baseline_reuse(self):
+        missing_cost = {'primary_comparison': {'outcome': 'C_faster'}, 'C': {'model_changed': False}}
+        self.assertIsNone(summarize_primary([missing_cost])['C_route_faster_fraction_of_matched'])
+        rows = [missing_cost, {'primary_comparison': {'outcome': 'C_faster', 'A_over_C_route_time': 2}}]
+        summary = summarize_primary(rows)
+        self.assertEqual(summary['C_unchanged_models'], 1)
+        self.assertEqual(summary['C_route_faster'], 1)
+        self.assertEqual(summary['C_route_faster_fraction_of_matched'], 1)
+        self.assertEqual(summary['C_route_faster_fraction_of_selected'], 0.5)
+
+    def test_primary_includes_repair_and_conversion_costs_and_censoring(self):
+        def checked(t):
+            group = dict(status='OPTIMAL', verification='PASS', original_objective='5/2', seconds=t)
+            self.metrics(group)
+            return group
+
+        report = dict(groups={'A': checked(8), 'C': checked(4)}, read_seconds=1,
+                      translation_seconds=0.25, candidate_generation_seconds=3,
+                      attempts=[dict(seconds=1.75), dict(seconds=4)], candidate_source='live_llm')
+        faster = primary_comparison(report)
+        self.assertEqual(faster['outcome'], 'C_faster')
+        self.assertEqual(faster['A_over_C_wall_time'], 2)
+        self.assertEqual(faster['candidate_route_seconds'], 10)
+        self.assertEqual(faster['A_over_C_route_time'], 0.8)
+        report['fzn_preparation_seconds'] = None
+        self.assertNotIn('A_over_C_route_time', primary_comparison(report))
+        report['groups']['A'] = checked(15.1)
+        censored = primary_comparison(report)
+        self.assertEqual(censored['outcome'], 'C_only_optimal')
+        self.assertNotIn('A_over_C_wall_time', censored)
+        rows = [{'primary_comparison': faster}, {'primary_comparison': censored}, {'status':'MISSING_INPUT'}]
+        summary = summarize_primary(rows)
+        self.assertEqual(summary['C_faster_fraction_of_selected'], 1/3)
+        self.assertEqual(summary['C_faster_fraction_of_matched'], 1)
+        self.assertEqual(summary['route_matched_pairs'], 1)
+        self.assertEqual(summary['C_route_faster'], 0)
+        self.assertEqual(summary['C_route_faster_fraction_of_matched'], 0)
+        self.assertEqual(summary['C_route_faster_fraction_of_selected'], 0)
+        report['groups']['C']['verification'] = 'FAIL'
+        self.assertEqual(primary_comparison(report)['outcome'], 'excluded')
 
 
 if __name__ == '__main__':

@@ -1,0 +1,492 @@
+"""Loopback dashboard. Launch the same CLI in a separate process for each experiment."""
+from __future__ import annotations
+
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import parse_qs, unquote, urlsplit
+from zipfile import BadZipFile
+
+from .catalog import SUBTIERS, catalog_rows, select_rows
+from .experiment import save_json
+
+
+_ASSETS = Path(__file__).with_name('web_assets')
+_CONTENT_TYPES = {'index.html': 'text/html', 'app.js': 'text/javascript', 'style.css': 'text/css'}
+_DEFAULTS = {
+    'index': '../data/miplib2017/index/MIPLIB2017_index.csv',
+    'instances': '../data/miplib2017/instances',
+    'models': '../data/miplib2017/models',
+    'solu': '../data/miplib2017/index/official/miplib2017-v38.solu',
+}
+
+
+def _component(value):
+    if (not isinstance(value, str) or not value or value.startswith('.')
+            or any(c in value for c in ('/', '\\', ':', '\0'))):
+        raise ValueError('无效的运行目录名或算例名称')
+    return value
+
+
+def _endpoint(value):
+    url = urlsplit(value)
+    if (url.scheme not in ('http', 'https') or not url.hostname or url.username is not None
+            or url.query or url.fragment or any(c.isspace() for c in value)):
+        raise ValueError('请输入有效的 HTTP(S) 服务地址，密钥请填在单独的输入框中')
+    return value.rstrip('/')
+
+
+def _string(params, field, default=''):
+    value = params.get(field, default)
+    if not isinstance(value, str) or any(c in value for c in ('\n', '\r', '\0')):
+        raise ValueError(f'{field} 应为单行文字')
+    return value.strip()
+
+
+def _json(path):
+    if path.is_symlink():
+        raise ValueError('运行记录不可链接到其他文件')
+    value = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(value, dict):
+        raise ValueError('运行记录格式不正确')
+    return value
+
+
+def _stop_tree(process):
+    """The MiniZinc driver may own its own session, separate from the CLI."""
+    if process.poll() is not None:
+        return
+    if os.name == 'nt':
+        subprocess.run(['taskkill', '/F', '/T', '/PID', str(process.pid)], capture_output=True)
+        return
+    # Freeze the CLI and every child before looking up the next generation.
+    # No new solver can start between enumeration and termination.
+    children = []
+    pending = [process.pid]
+    try:
+        while pending:
+            pid = pending.pop()
+            try:
+                os.kill(pid, signal.SIGSTOP)
+            except ProcessLookupError:
+                continue
+            children.append(pid)
+            child_lists = list(Path(f'/proc/{pid}/task').glob('*/children'))
+            if child_lists:
+                for child_list in child_lists:
+                    try:
+                        pending.extend(map(int, child_list.read_text().split()))
+                    except FileNotFoundError:
+                        continue
+            else:
+                ps = subprocess.run(['ps', '-Ao', 'pid=,ppid='], text=True, capture_output=True)
+                for line in ps.stdout.splitlines():
+                    child, parent = line.split()
+                    if int(parent) == pid:
+                        pending.append(int(child))
+    finally:
+        for pid in reversed(children):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+class Dashboard:
+    def __init__(self, repository):
+        self.repository = Path(repository).resolve()
+        self.workspace = self.repository.parent
+        self.runs = self.repository / 'runs'
+        self.metadata = self.runs / '.web'
+        if self.runs.is_symlink() or self.metadata.is_symlink():
+            raise ValueError('请使用仓库内独立的 runs 目录')
+        self.metadata.mkdir(exist_ok=True, parents=True)
+        self.lock = threading.Lock()
+        self.job = None
+
+    def config(self):
+        exists = {key: (self.repository / value).exists() for key, value in _DEFAULTS.items()}
+        base = os.environ.get('LLM_BASE_URL', '')
+        try:
+            base = _endpoint(base)
+        except ValueError:
+            base = ''
+        return {**_DEFAULTS, 'exists': exists, 'tiers': SUBTIERS, 'base_url': base,
+                'llm_model': os.environ.get('LLM_MODEL', ''),
+                'has_api_key': bool(os.environ.get('LLM_API_KEY') or os.environ.get('OPENAI_API_KEY'))}
+
+    def _path(self, params, key, *, allow_missing=False):
+        raw = _string(params, key, _DEFAULTS[key])
+        if not raw:
+            raise ValueError(f'请在数据设置中填写 {key} 路径')
+        path = (self.repository / raw).resolve()
+        if not path.is_relative_to(self.workspace):
+            raise ValueError(f'路径须位于工作目录 {self.workspace} 内')
+        if not allow_missing and not path.exists():
+            raise ValueError(f'未找到 {raw}，请检查数据设置中的 {key} 路径')
+        return path
+
+    def _source(self, params, *, listing=False):
+        index = self._path(params, 'index')
+        if not (index.is_file() and index.suffix.lower() in ('.csv', '.zip')):
+            raise ValueError('请选择 CSV 或 ZIP 格式的 MIPLIB 索引')
+        instances = self._path(params, 'instances', allow_missing=listing)
+        if listing and not instances.exists():
+            return index, instances, {}
+        if not instances.is_dir():
+            raise ValueError('请选择包含 MPS 的算例目录')
+        files = {}
+        for file in instances.rglob('*'):
+            if file.name.lower().endswith(('.mps', '.mps.gz')) and file.is_file():
+                if not file.resolve().is_relative_to(self.workspace):
+                    raise ValueError('MPS 文件路径超出工作目录')
+                name = file.name[:-7] if file.name.lower().endswith('.gz') else file.name[:-4]
+                files.setdefault(name, []).append(file)
+        return index, instances, files
+
+    def catalog(self, params):
+        index, instances, files = self._source(params, listing=True)
+        rows = catalog_rows(index, params.get('scope', 'benchmark'))
+        for row in rows:
+            row['available'] = len(files.get(row['instance'], ())) == 1
+        response = {'rows': rows, 'tiers': SUBTIERS}
+        if not instances.is_dir():
+            response['warning'] = '已读取索引，请在数据路径中指定本地算例目录'
+        return response
+
+    def _run_path(self, run_id):
+        path = self.runs / _component(run_id)
+        if path.is_symlink():
+            raise ValueError('运行目录不可使用符号链接')
+        return path
+
+    def _command(self, params, output):
+        mode = _string(params, 'mode')
+        if mode not in ('baseline', 'live', 'replay'):
+            raise ValueError('请选择基线、在线生成或冻结复测')
+        names = params.get('names')
+        if not isinstance(names, list) or not names or any(not isinstance(n, str) for n in names):
+            raise ValueError('请至少选择一个有效算例')
+        index, instances, files = self._source(params)
+        scope = _string(params, 'scope', 'benchmark')
+        rows = select_rows(index, scope, names=names)
+        names = [r['instance'] for r in rows]
+        for name in names:
+            if name.startswith('-'):
+                raise ValueError('算例名称不能以连字符开头')
+            if len(files.get(name, ())) != 1:
+                raise ValueError(f'{name} 的 MPS 文件缺失或有重名')
+        replay = None
+        if mode == 'replay':
+            replay = self._run_path(params.get('replay_from'))
+            if not replay.is_dir():
+                raise ValueError('未找到上次的运行目录')
+        if replay and (replay / 'report.json').is_file():
+            if names != [_json(replay / 'report.json').get('instance')]:
+                raise ValueError('单例复测须选择原运行使用的算例')
+            args = ['run', str(files[names[0]][0]), '--index', str(index)]
+        else:
+            args = ['batch', str(index), str(instances), '--scope', scope, '--names', *names]
+            if replay:
+                for name in names:
+                    previous = replay / _component(name)
+                    if previous.is_symlink() or not (previous / 'report.json').is_file():
+                        raise ValueError(f'冻结目录缺少 {name} 的实验记录')
+        if replay:
+            args.extend(['--replay-from', str(replay)])
+        args.extend(['--output', str(output)])
+        for key in ('models', 'solu'):
+            if key == 'models' and mode != 'live':
+                continue
+            if not params.get(key, (self.repository / _DEFAULTS[key]).exists()):
+                continue
+            path = self._path(params, key)
+            if key == 'solu':
+                if not path.is_file() or path.suffix.lower() != '.solu':
+                    raise ValueError('请选择 .solu 格式的参考文件')
+                args.extend(['--solu', str(path)])
+            elif path.is_dir():
+                args.extend(['--models-dir', str(path)])
+            elif path.is_file() and path.suffix.lower() == '.zip':
+                args.extend(['--models-zip', str(path)])
+            else:
+                raise ValueError('请选择模型目录或 models.zip')
+        args.extend(self._solver_options(params, mode))
+        env = self._connection(params, mode)
+        if mode == 'live':
+            args.extend(['--live', '--wire-api', _string(params, 'wire_api', 'chat'),
+                         '--matrix-context', _string(params, 'matrix_context', 'summary')])
+        # Preserve the offline launcher's -S/PYTHONPATH or -E/-s environment.
+        flags = [flag for enabled, flag in ((sys.flags.no_site, '-S'), (sys.flags.ignore_environment, '-E'),
+                                             (sys.flags.no_user_site, '-s')) if enabled]
+        return [sys.executable, *flags, '-B', '-u', '-m', 'mip_to_cp', *args], env, len(names)
+
+    @staticmethod
+    def _solver_options(params, mode):
+        args = []
+        skip = params.get('skip_linear', False)
+        context = _string(params, 'matrix_context', 'summary')
+        if context not in ('summary', 'both', 'mps', 'fzn'):
+            raise ValueError('请选择有效的矩阵输入模式')
+        if type(skip) is not bool or (skip and (mode == 'baseline' or
+                                                mode == 'live' and context in ('fzn', 'both'))):
+            raise ValueError('基线或需要 FZN 的实验应启用 B 组')
+        if skip:
+            args.append('--skip-linear')
+        cp_search = _string(params, 'cp_search', 'free')
+        if cp_search not in ('free', 'default'):
+            raise ValueError('请选择有效的搜索模式')
+        args.extend(['--cp-search', cp_search])
+        for key, default, minimum in (('seconds', 600, 1), ('workers', 1, 1), ('seed', 0, 0),
+                                       ('repairs', 1, 0), ('audit_limit', 0, 0), ('llm_timeout', 180, 1)):
+            value = params.get(key, default)
+            real = key in ('seconds', 'llm_timeout')
+            if (type(value) not in ((float, int) if real else (int,)) or
+                    not minimum <= value <= 2147483647):
+                raise ValueError(f'{key} 数值超出有效范围')
+            args.extend(['--' + key.replace('_', '-'), str(value)])
+        cuts = params.get('checkpoints', [])
+        if (not isinstance(cuts, list) or
+                any(type(x) not in (float, int) or not 0 < x <= params.get('seconds', 600) for x in cuts)):
+            raise ValueError('时间截点须为不超过求解时限的正数')
+        if cuts:
+            args.extend(['--checkpoints', *map(str, cuts)])
+
+        return args
+
+    def _connection(self, params, mode):
+        env = os.environ.copy()
+        for key in ('LLM_API_KEY', 'OPENAI_API_KEY', 'LLM_BASE_URL', 'LLM_MODEL'):
+            env.pop(key, None)
+        if mode == 'live':
+            defaults = self.config()
+            base = _endpoint(_string(params, 'base_url', defaults['base_url']))
+            model = _string(params, 'llm_model', defaults['llm_model'])
+            wire = _string(params, 'wire_api', 'chat')
+            if not model or wire not in ('chat', 'responses'):
+                raise ValueError('请填写模型名称并选择有效的接口格式')
+            key = _string(params, 'api_key')
+            if not key and base == defaults['base_url']:
+                key = os.environ.get('LLM_API_KEY') or os.environ.get('OPENAI_API_KEY', '')
+            env.update(LLM_API_KEY=key, LLM_BASE_URL=base, LLM_MODEL=model)
+        return env
+
+    def start(self, params):
+        run_id = time.strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(3)
+        output = self._run_path(run_id)
+        command, env, total = self._command(params, output)
+        with self.lock:
+            if self.job:
+                raise ValueError('已有实验正在进行，请等待完成或先停止')
+            state = dict(id=run_id, created=time.time(), total=total, status='running',
+                         mode=params.get('mode'), completed=0, log='')
+            save_json(self.metadata / f'{run_id}.json', state)
+            try:
+                process = subprocess.Popen(command, cwd=self.repository, env=env, stdout=subprocess.PIPE,
+                                           stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace',
+                                           start_new_session=(os.name == 'posix'))
+            except OSError:
+                (self.metadata / f'{run_id}.json').unlink(missing_ok=True)
+                raise
+            self.job = process, state
+            self.watcher = threading.Thread(target=self._watch, args=(process, state, env.get('LLM_API_KEY')),
+                                            daemon=True)
+            self.watcher.start()
+        return {'id': run_id}
+
+    def _watch(self, process, state, secret):
+        lines = deque(maxlen=100)
+        with process.stdout:
+            for line in process.stdout:
+                if secret:
+                    line = line.replace(secret, '***')
+                lines.append(line[:2048])
+                with self.lock:
+                    state['log'] = ''.join(lines)
+        code = process.wait()
+        with self.lock:
+            if state['status'] == 'running':
+                state['status'] = 'completed' if code == 0 else 'failed'
+            self.job = None
+            save_json(self.metadata / (state['id'] + '.json'), state)
+
+    def stop(self, run_id):
+        with self.lock:
+            if not self.job or self.job[1]['id'] != run_id:
+                raise ValueError('该实验已结束或不存在')
+            process, state = self.job
+            state['status'] = 'stopped'
+            _stop_tree(process)
+            watcher = self.watcher
+        watcher.join(timeout=5)
+        return {'id': run_id, 'status': 'stopped'}
+
+    def detail(self, run_id, *, include_report=True):
+        path = self._run_path(run_id)
+        with self.lock:
+            state = self.job[1].copy() if self.job and self.job[1]['id'] == run_id else None
+        metadata = self.metadata / (run_id + '.json')
+        if state is None and metadata.is_file():
+            state = _json(metadata)
+            if state['status'] == 'running':
+                state['status'] = 'stopped'
+        batch = path / 'batch.json'
+        single = path / 'report.json'
+        if batch.is_file():
+            report = _json(batch)
+            completed = len(report['cases'])
+        elif single.is_file():
+            report = _json(single)
+            completed = 1
+        elif state is not None:
+            report, completed = None, 0
+        else:
+            raise FileNotFoundError('找不到该实验记录')
+        if state is None:
+            failed = report.get('status') in ('ERROR', 'VALIDATION_FAILED', 'PARTIAL')
+            failed |= any(report.get('outcomes', {}).get(s) for s in ('ERROR', 'VALIDATION_FAILED', 'PARTIAL', 'MISSING_INPUT'))
+            state = dict(id=run_id, created=path.stat().st_mtime, total=completed, log='',
+                         status='failed' if failed else 'completed')
+        state['completed'] = completed
+        if include_report:
+            state['report'] = report
+        else:
+            state.pop('log', None)
+        return state
+
+    def history(self):
+        names = {d.name for d in self.runs.iterdir()
+                 if not d.name.startswith('.') and d.is_dir() and not d.is_symlink()}
+        names.update(f.stem for f in self.metadata.glob('*.json'))
+        runs = []
+        for name in names:
+            try:
+                runs.append(self.detail(name, include_report=False))
+            except (OSError, KeyError, ValueError):
+                continue
+        with self.lock:
+            active = self.job[1]['id'] if self.job else None
+        return {'active': active, 'runs': sorted(runs, key=lambda run: run['created'], reverse=True)}
+
+    def case(self, run_id, name):
+        run = self._run_path(run_id)
+        if (run / 'report.json').is_file():
+            report = _json(run / 'report.json')
+            if report.get('instance') != name:
+                raise ValueError('该次运行不包含指定算例')
+            return report
+        directory = run / _component(name)
+        if directory.is_symlink():
+            raise ValueError('禁止从外部链接读取实验结果')
+        return _json(directory / 'report.json')
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # Request URLs may contain local paths.
+
+    def _send(self, status, result, mime='application/json'):
+        body = result if isinstance(result, bytes) else json.dumps(result, ensure_ascii=False).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', mime + '; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
+        self.send_header('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; object-src 'none'; "
+                         "base-uri 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _dispatch(self):
+        app = self.server.app
+        request = urlsplit(self.path)
+        path = request.path
+        parts = [unquote(s) for s in path.split('/')]
+        if self.command == 'POST':
+            length = int(self.headers.get('Content-Length', '0'))
+            if self.headers.get_content_type() != 'application/json' or length < 0 or length > 256 * 1024:
+                raise ValueError('请提交不超过 256 KB 的 JSON')
+            body = json.loads(self.rfile.read(length) or b'{}')
+            if not isinstance(body, dict):
+                raise ValueError('请求须为 JSON 对象')
+            if path == '/api/runs':
+                return self._send(201, app.start(body))
+            if len(parts) == 5 and parts[1:3] == ['api', 'runs'] and parts[4] == 'stop':
+                return self._send(200, app.stop(parts[3]))
+        elif path == '/api/config':
+            return self._send(200, app.config())
+        elif path == '/api/catalog':
+            params = {k: v[0] for k, v in parse_qs(request.query, keep_blank_values=True).items()}
+            return self._send(200, app.catalog(params))
+        elif path == '/api/runs':
+            return self._send(200, app.history())
+        elif len(parts) == 4 and parts[1:3] == ['api', 'runs']:
+            return self._send(200, app.detail(parts[3]))
+        elif len(parts) == 6 and parts[1:3] == ['api', 'runs'] and parts[4] == 'cases':
+            return self._send(200, app.case(parts[3], parts[5]))
+        elif path == '/' or (len(parts) == 2 and parts[1] in _CONTENT_TYPES):
+            name = parts[1] or 'index.html'
+            return self._send(200, (_ASSETS / name).read_bytes(), _CONTENT_TYPES[name])
+        self._send(404, {'error': '未找到页面或接口'})
+
+    def do_GET(self):
+        host = self.headers.get('Host')
+        allowed = {f'{name}:{self.server.server_port}' for name in ('localhost', '127.0.0.1')}
+        if self.server.server_port == 80:
+            allowed.update(('localhost', '127.0.0.1'))
+        external = self.headers.get('Sec-Fetch-Site') not in (None, 'same-origin', 'none')
+        opening_page = self.command == 'GET' and self.path in ('/', '/index.html')
+        if (host not in allowed or self.headers.get('Origin') not in (None, f'http://{host}')
+                or (external and not opening_page)):
+            return self._send(403, {'error': '只接受本机同源请求'})
+        try:
+            self._dispatch()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except FileNotFoundError as exc:
+            self._send(404, {'error': str(exc)})
+        except (ValueError, OSError, BadZipFile, KeyError, TypeError) as exc:
+            self._send(400, {'error': str(exc)})
+
+    do_POST = do_GET
+
+
+def make_server(port=8765, repository=None):
+    app = Dashboard(repository or Path.cwd())
+    server = ThreadingHTTPServer(('127.0.0.1', port), _Handler)
+    server.app = app
+    return server
+
+
+def serve(port=8765):
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    with make_server(port) as server:
+        print(f'打开 http://127.0.0.1:{server.server_port}/ 进入实验台。按 Ctrl+C 退出。', flush=True)
+        on_main_thread = threading.current_thread() is threading.main_thread()
+        if on_main_thread:
+            old_handler = signal.signal(signal.SIGTERM, interrupt)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if on_main_thread:
+                signal.signal(signal.SIGTERM, old_handler)
+            job = server.app.job
+            if job:
+                try:
+                    server.app.stop(job[1]['id'])
+                except ValueError:
+                    pass  # The experiment may already have exited.
+    return 0

@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from zipfile import ZipFile
 
-from mip_to_cp.catalog import catalog_rows, load_evidence
+from mip_to_cp.catalog import catalog_rows, load_evidence, select_rows
 
 
 class CatalogTest(unittest.TestCase):
@@ -54,6 +54,49 @@ class CatalogTest(unittest.TestCase):
         with ZipFile(bundle, "w") as archive:
             archive.write(path, "MIPLIB2017_index.csv")
         self.assertEqual(rows, catalog_rows(bundle, "benchmark"))
+
+    def test_select_subtiers_and_named_cases(self):
+        defaults = {
+            "实例": "", "Benchmark_v2": "1", "有建模源码或同族模板": "0", "可由AMPL读取": "0",
+            "AMPL有对应实例数据": "0", "有MiniZinc源码": "0", "有问题描述": "1",
+            "二元变量数": "1", "一般整数变量数": "0", "连续变量数": "0", "约束数": "1",
+            "官网简介开头": "Choose a tour. Solved with Gurobi in 30 seconds.", "数据或状态": "",
+            "源码匹配依据": "", "源码在models.zip中的位置": "", "中文问题简介": "旅行商问题",
+        }
+        source = {"有建模源码或同族模板": "1", "源码在models.zip中的位置": "src/build.cpp"}
+        cases = {
+            "template": {**source, "可由AMPL读取": "1", "源码匹配依据": "matching family template"},
+            "direct": {**source, "源码匹配依据": "matching model and MPS constraint names"},
+            "code": source,
+            "package": {**source, "源码在models.zip中的位置": "src/family.tar.gz"},
+            "data": {"数据或状态": "family/input.dat"},
+            "short": {},
+            "long": {"官网简介开头": "Find a schedule for every class and assign a room of appropriate size."},
+            "secret": {"官网简介开头": "The optimal value is 300.", "中文问题简介": ""},
+            "other": {"Benchmark_v2": "0"},
+            "mixed": {"连续变量数": "3"},
+        }
+        path = self.root / "test.csv"
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=defaults)
+            writer.writeheader()
+            for name, updates in cases.items():
+                writer.writerow({**defaults, **updates, "实例": name})
+        rows = select_rows(path, "benchmark")
+        self.assertEqual([r["subtier"] for r in rows],
+                         ["P2a", "P2b", "P2c", "P2e", "P3a", "P3b", "P3c", "P4"])
+        self.assertEqual(rows[-2]["description"], "旅行商问题\nChoose a tour.")
+        self.assertEqual(rows[-1]["description"], "")
+        selected = select_rows(path, "benchmark", tiers=["P2", "p3B"],
+                               names=["long", "long", "template", "direct"], limit=2)
+        self.assertEqual([r["instance"] for r in selected], ["long", "template"])
+        self.assertEqual(select_rows(path, "benchmark", tiers=["P3b"]), [rows[5]])
+        self.assertEqual(select_rows(path, "collection", names=["other"])[0]["instance"], "other")
+        for kwargs in ({"names": ["mixed"]}, {"names": ["other"]}, {"names": ["bad"]}, {"names": []},
+                       {"names": ["template", "missing"], "limit": 1}, {"names": ["short"], "tiers": ["P2"]},
+                       {"limit": 0}, {"tiers": ["P9"]}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                select_rows(path, "benchmark", **kwargs)
 
     def test_invalid_index(self):
         path = self.root / "catalog.csv"

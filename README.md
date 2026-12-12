@@ -5,7 +5,11 @@
 The framework does not replace an optimization solver. Instead, it asks an LLM to propose an equivalent (reformulated) model and verifies the resulting solution in the original model.
 Currently, modeling languages AMPL and MiniZinc are supported; other formats can be extended using this framework.
 
-This fork also provides a pure-integer MIPLIB benchmark. Its `run` and `batch` commands compare native HiGHS, a direct linear MiniZinc translation, and an LLM reformulation on OR-Tools CP-SAT. The benchmark records the worker cap, seed, search settings, wall-time budget and fixed-time results. Replay a saved candidate to compare search settings or seeds on the same formulation. See the [MIP → CP experiment guide (中文)](docs/mip-to-cp.md).
+### MIPLIB 2017 · MIP → CP
+
+The primary comparison in this fork is **A vs C**. How often can an LLM reformulate a pure-integer MIP so that OR-Tools CP-SAT solves it faster than HiGHS solves the original MPS? An optional direct linear CP translation (B) helps isolate the effect of modeling. The live loop feeds compilation and solution verification failures back to the LLM for repair.
+
+Run `python3 -m mip_to_cp web` (or `mipcp web` with the offline launcher) and open [the local dashboard](http://127.0.0.1:8765/). Select instances by name or evidence tier, configure runs and inspect results. The CLI also supports frozen-candidate replay with different seeds and search settings. [实验流程与操作指南](docs/mip-to-cp.md) · [MIP → CP 建模研究依据](docs/mip-to-cp-research.md)
 
 ## 1. Core capabilities
 

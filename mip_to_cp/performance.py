@@ -1,4 +1,5 @@
 """Time-budget observations and paired comparisons in the original objective units."""
+from collections import Counter
 from fractions import Fraction
 from itertools import combinations
 import math
@@ -178,3 +179,69 @@ def summarize_performance(results, checkpoints=None):
                 counts['unranked'] -= 1
                 counts[outcome] += 1
     return {'selected_cases': len(results), 'checkpoints': list(tables.values())}
+
+
+def primary_comparison(report):
+    """Compare solver wall times and the cost of constructing C on this invocation.
+
+    Only rank paired, checked optima. A single proof gives a censored observation.
+    Keep unknown/missing cases in the denominator when aggregating experiments.
+    """
+    groups = report['groups']
+    comparison = {'pair': 'A_C', 'outcome': 'unavailable'}
+    if 'A' not in groups or 'C' not in groups:
+        return comparison
+    native, candidate = groups['A'], groups['C']
+    comparison['candidate_route_seconds'] = sum((
+        report['read_seconds'], report['translation_seconds'], report['candidate_generation_seconds'],
+        report.get('excerpt_seconds', 0), report.get('fzn_preparation_seconds') or 0,
+        sum(trial.get('seconds', 0) for trial in report['attempts']),
+    ))
+    if report.get('fzn_preparation_seconds', 0) is None:
+        # A FlatZinc sample was consumed, but the compiler did not return its cost.
+        comparison['candidate_route_seconds'] = None
+    comparison['cost_scope'] = report['candidate_source']
+    comparison['native_seconds'] = native['seconds']
+    if not all(_admissible(group) for group in (native, candidate)):
+        comparison['outcome'] = 'excluded'
+        return comparison
+
+    def proved(run):
+        point = run['performance']['checkpoints'][-1]
+        return point['proof_status'] == 'OPTIMAL' and point['incumbent_status'] == 'verified'
+
+    a_proved, c_proved = proved(native), proved(candidate)
+    if a_proved and c_proved:
+        if native['original_objective'] != candidate['original_objective']:
+            comparison['outcome'] = 'excluded'
+            return comparison
+        a_time, c_time = native['seconds'], candidate['seconds']
+        if c_time > 0:
+            comparison['A_over_C_wall_time'] = a_time / c_time
+        if comparison['candidate_route_seconds'] and comparison['candidate_route_seconds'] > 0:
+            comparison['A_over_C_route_time'] = a_time / comparison['candidate_route_seconds']
+        comparison['outcome'] = 'tie' if a_time == c_time else ('C_faster' if c_time < a_time else 'A_faster')
+    elif a_proved:
+        comparison['outcome'] = 'A_only_optimal'
+    elif c_proved:
+        comparison['outcome'] = 'C_only_optimal'
+    else:
+        comparison['outcome'] = 'neither_optimal'
+    return comparison
+
+
+def summarize_primary(rows):
+    """Use every selected instance, including missing/unsupported cases, in coverage."""
+    outcomes = Counter(row.get('primary_comparison', {}).get('outcome', 'unavailable') for row in rows)
+    matched = outcomes['C_faster'] + outcomes['A_faster'] + outcomes['tie']
+    route_ratios = [row['primary_comparison']['A_over_C_route_time'] for row in rows
+                    if 'A_over_C_route_time' in row.get('primary_comparison', {})]
+    route_wins = sum(ratio > 1 for ratio in route_ratios)
+    return {'pair': 'A_C', 'selected_cases': len(rows), 'outcome_counts': dict(outcomes),
+            'route_matched_pairs': len(route_ratios), 'C_route_faster': route_wins,
+            'C_route_faster_fraction_of_selected': route_wins / len(rows) if rows else None,
+            'C_route_faster_fraction_of_matched': route_wins / len(route_ratios) if route_ratios else None,
+            'C_unchanged_models': sum(row.get('C', {}).get('model_changed') is False for row in rows),
+            'matched_optimal_pairs': matched,
+            'C_faster_fraction_of_selected': outcomes['C_faster'] / len(rows) if rows else None,
+            'C_faster_fraction_of_matched': outcomes['C_faster'] / matched if matched else None}

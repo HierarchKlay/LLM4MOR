@@ -25,7 +25,9 @@ def protocol(options):
     except OSError:
         pass
     return {
-        'version': 2,
+        'version': 3, 'primary_pair': 'A_C',
+        'linear_baseline': not options.skip_linear, 'max_repairs': options.repairs,
+        'matrix_context': options.matrix_context,
         'clock': 'engine_input_wall',
         'clock_scope': {'A': 'native input preparation, MPS reading and HiGHS.run',
                         'B/C': 'MiniZinc invocation including flattening and CP-SAT'},
@@ -73,5 +75,7 @@ def frozen_candidate(root, source_hash, linear):
                   'generation_seconds': prior.get('generation_seconds',
                       previous.get('candidate_generation_seconds') if previous.get('candidate_source') == 'live_llm' else None)}
     candidate = {key: selected.get(key) for key in ('kind', 'justification')}
+    if selected.get('mapping'):
+        candidate['mapping'] = selected['mapping']
     candidate['model'] = old_model.read_text(encoding='utf-8')
     return candidate, provenance

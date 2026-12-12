@@ -1,5 +1,6 @@
 """Bounded lookups into the parsed MPS using original row and column ordinals."""
 
+import json
 from itertools import islice
 
 from .mps import Model
@@ -73,3 +74,30 @@ def lookup(model: Model, query: dict) -> dict:
         entry["truncated"] = total > len(entry["terms"] if rows else entry["incidents"])
     return dict(kind=query["kind"], entries=list(entries.values()),
                 truncated=following is not None, next_start=None if following is None else following + 1)
+
+
+def query_page(result: dict, limit: int) -> str:
+    """Preserve valid JSON and resumable cursors if the caller's budget is smaller."""
+    page = dict(result)
+    text = json.dumps(page, ensure_ascii=False, separators=(",", ":"))
+    if len(text) <= limit:
+        return text
+    entries = list(page.get("entries", []))
+    while len(entries) > 1:
+        next_start = entries.pop()["id"]
+        page.update(entries=entries, truncated=True, next_start=next_start)
+        text = json.dumps(page, ensure_ascii=False, separators=(",", ":"))
+        if len(text) <= limit:
+            return text
+    if entries:
+        entry = dict(entries[0])
+        key = "terms" if page["kind"] == "rows" else "incidents"
+        terms = list(entry[key])
+        page.update(entries=[entry], truncated=True)
+        while len(terms) > 1:
+            terms.pop()
+            entry.update({key: terms}, truncated=True, next_offset=entry["offset"] + len(terms))
+            text = json.dumps(page, ensure_ascii=False, separators=(",", ":"))
+            if len(text) <= limit:
+                return text
+    return json.dumps({"truncated": True, "reason": "A record exceeds the query budget."})

@@ -1,4 +1,4 @@
-"""Read explicitly indexed supplementary model files from MIPLIB models.zip."""
+"""Read explicitly indexed files from the MIPLIB models archive or an extracted tree."""
 
 import gzip
 import io
@@ -83,23 +83,27 @@ def _nested_files(outer, container, names):
     if entry.file_size > _NESTED_BYTES:
         raise ValueError(f"Nested archive exceeds {_NESTED_BYTES} bytes: {container}")
     with outer.open(entry) as raw:
-        if container.endswith(".zip"):
-            with ZipFile(io.BytesIO(raw.read(_NESTED_BYTES + 1))) as archive:
-                return _zip_files(archive, names)
-        if container.endswith((".tar.gz", ".tgz")):
-            found = {}
-            with tarfile.open(fileobj=raw, mode="r|gz") as archive:
-                for member in archive:
-                    if member.offset_data + member.size > _TAR_BYTES:
-                        raise ValueError(f"Nested tar exceeds {_TAR_BYTES} decoded bytes: {container}")
-                    # tar archives created with 'tar ... .' commonly include a './' prefix.
-                    name = member.name.removeprefix("./")
-                    if name in names and member.isfile():
-                        with archive.extractfile(member) as content:
-                            found[name] = _prefix(content, name)
-                        if len(found) == len(names):
-                            break
-            return found
+        return _read_container(raw, container, names)
+
+
+def _read_container(raw, container, names):
+    if container.endswith(".zip"):
+        with ZipFile(io.BytesIO(raw.read(_NESTED_BYTES + 1))) as archive:
+            return _zip_files(archive, names)
+    if container.endswith((".tar.gz", ".tgz")):
+        found = {}
+        with tarfile.open(fileobj=raw, mode="r|gz") as archive:
+            for member in archive:
+                if member.offset_data + member.size > _TAR_BYTES:
+                    raise ValueError(f"Nested tar exceeds {_TAR_BYTES} decoded bytes: {container}")
+                # tar archives created with 'tar ... .' commonly include a './' prefix.
+                name = member.name.removeprefix("./")
+                if name in names and member.isfile():
+                    with archive.extractfile(member) as content:
+                        found[name] = _prefix(content, name)
+                    if len(found) == len(names):
+                        break
+        return found
     return {}
 
 
@@ -127,6 +131,35 @@ def archive_evidence(path: Path, row: dict, *, allow_reference_mzn: bool = False
             for name, payload in _nested_files(archive, container, names).items():
                 previews[(container, name)] = payload
 
+    return _filter_previews(targets, previews, "models.zip!", allow_reference_mzn)
+
+
+def extracted_evidence(root: Path, row: dict, allow_reference_mzn: bool = False) -> dict[str, str]:
+    """Read only the named regular files inside an extracted models.zip tree."""
+    root = Path(root).resolve()
+    targets = _targets(row, allow_reference_mzn)
+    previews = {}
+    nested = defaultdict(set)
+    for container, inner in targets:
+        if inner is not None:
+            nested[container].add(inner)
+    for name in dict.fromkeys(container for container, _ in targets):
+        path = root / name
+        # Reject symlink aliases to other files, even aliases within this directory.
+        if not path.is_file() or path.resolve() != path:
+            continue
+        if name in nested and path.stat().st_size > _NESTED_BYTES:
+            raise ValueError(f"Nested archive exceeds {_NESTED_BYTES} bytes: {name}")
+        with path.open("rb") as raw:
+            if name in nested:
+                for inner, payload in _read_container(raw, name, nested[name]).items():
+                    previews[(name, inner)] = payload
+            else:
+                previews[(name, None)] = _prefix(raw, name)
+    return _filter_previews(targets, previews, "models/", allow_reference_mzn)
+
+
+def _filter_previews(targets, previews, prefix, allow_reference_mzn):
     with TemporaryDirectory(prefix="mipcp-evidence-") as tmp:
         # Mirror only vetted relative names under private directories so the
         # local reader also applies its directory, filename and content filters.
@@ -139,6 +172,6 @@ def archive_evidence(path: Path, row: dict, *, allow_reference_mzn: bool = False
             local = Path(tmp, str(index), *parts)
             local.parent.mkdir(parents=True, exist_ok=True)
             local.write_bytes(previews[target])
-            labels[str(local)] = "models.zip!" + "!".join(part for part in target if part is not None)
+            labels[str(local)] = prefix + "!".join(part for part in target if part is not None)
         filtered = load_evidence([Path(name) for name in labels], allow_reference_mzn=allow_reference_mzn)
         return {labels[name]: text for name, text in filtered.items()}

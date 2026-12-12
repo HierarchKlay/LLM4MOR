@@ -76,6 +76,16 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(len(requests), 3)
                 self.assertNotIn('91234567', json.dumps(requests))
                 self.assertIn('contradiction', report['attempts'][0])
+                first = report['attempts'][0]
+                self.assertTrue(first['repair_requested'])
+                self.assertEqual(first['failure_reason'], first['contradiction'])
+                self.assertIn(first['failure_reason'], str(requests[-1]))
+                for attempt in report['attempts']:
+                    path = directory / attempt['directory'] / attempt['mapping_file']
+                    mapping = json.loads(path.read_text())
+                    self.assertEqual(mapping['model_sha256'], attempt['model_sha256'])
+                    self.assertEqual(mapping['output'], 'x')
+                    self.assertEqual(len(mapping['original_columns']), 3)
                 candidate = report['groups']['C']
                 self.assertEqual((candidate['kind'], candidate['original_objective']), ('optimality_only', '5/2'))
                 self.assertEqual(candidate['verification'], 'PASS')

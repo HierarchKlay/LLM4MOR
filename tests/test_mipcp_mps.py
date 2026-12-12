@@ -74,6 +74,17 @@ class MpsTests(unittest.TestCase):
         self.assertIn("offset = 15;", (self.out / "instance.dzn").read_text())
         self.assertEqual(model.describe()["n_nonzeros"], 6)
 
+    def test_family_summary_chooses_nonempty_rows_and_scaled_samples(self):
+        source = PROBLEM.replace(" L limit", " L room(1)\n L limit").replace("limit", "room(2)")
+        summary = self.read(source).describe()
+        group = summary["row_families"][0]
+        self.assertEqual((group["prefix"], group["count"], group["nonempty_count"]), ("room", 2, 1))
+        first = summary["row_examples"][0]
+        self.assertEqual((first["index"], first["name"], first["coefficients"]), (2, "room(2)", [-1, 2]))
+        self.assertEqual(first["column_names"], ["y", "x"])
+        self.assertEqual([e["cost"] for e in summary["objective_examples"]], [25, -6])
+        self.assertEqual(summary["objective_offset"], 15)
+
     def test_missing_bounds_on_integer_markers_are_binary(self):
         text = PROBLEM.split("BOUNDS")[0] + "ENDATA\n"
         model = self.read(text.replace("OBJSENSE\n MAX\n", ""))

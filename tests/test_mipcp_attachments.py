@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from mip_to_cp.attachments import archive_evidence
+from mip_to_cp.attachments import archive_evidence, extracted_evidence
 
 
 class ArchiveEvidenceTest(unittest.TestCase):
@@ -66,6 +66,35 @@ class ArchiveEvidenceTest(unittest.TestCase):
                 "case.solution.dat": "x=4;", "expert.mzn.txt": "var int: x;"}
         self.bundle(data)
         self.assertEqual(archive_evidence(self.path, {"source_location": " | ".join(data)}), {})
+
+    def test_extracted_tree_uses_same_limits_and_filters(self):
+        root = self.path.parent / "models"
+        root.mkdir()
+        (root / "source.lp").write_text("x" * 50000)
+        (root / "forbidden.dat").write_text("=best= case 10")
+        (root / "other.mod").write_text("var x;")
+        (root / "expert.mzn").write_text("solve satisfy;")
+        (root / "source.dat.gz").write_bytes(gzip.compress(b"param x := 1;"))
+        (self.path.parent / "outside.mod").write_text("outside")
+        (root / "alias.mod").symlink_to(self.path.parent / "outside.mod")
+        row = {"source_location": "source.lp | alias.mod | ../outside.mod | forbidden.dat | expert.mzn",
+               "data_note": "source.dat.gz | unknown.dzn"}
+        evidence = extracted_evidence(root, row)
+        self.assertEqual(list(evidence), ["models/source.lp", "models/source.dat.gz"])
+        self.assertIn("[TRUNCATED:", evidence["models/source.lp"])
+        self.assertLessEqual(len(evidence["models/source.lp"]), 12000)
+        self.assertEqual(evidence["models/source.dat.gz"], "param x := 1;")
+        self.assertIn("models/expert.mzn", extracted_evidence(root, row, allow_reference_mzn=True))
+        self.assertEqual(extracted_evidence(root, {"source_location": "missing.mod"}), {})
+
+    def test_extracted_tree_with_nested_source_and_data(self):
+        with ZipFile(self.path, "w") as archive:
+            archive.writestr("family/source.mod", "var x;")
+            archive.writestr("family/instance.dat", "n = 12;")
+        row = {"source_location": self.path.name + "!family/source.mod", "data_note": "family/instance.dat"}
+        prefix = "models/" + self.path.name + "!"
+        self.assertEqual(extracted_evidence(self.path.parent, row),
+                         {prefix + "family/source.mod": "var x;", prefix + "family/instance.dat": "n = 12;"})
 
     def test_package_only_source_does_not_guess(self):
         self.bundle({"family/models.zip": b"not needed", "alternative.mod": "var y;"})

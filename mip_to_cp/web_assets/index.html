@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LLM4MOR · MIP → CP 实验台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="frame top">
+    <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>LLM4MOR</div>
+    <nav>
+      <button id="newTab" class="on"><span data-icon="grid"></span>新建实验</button>
+      <button id="historyTab"><span data-icon="history"></span>实验记录</button>
+    </nav>
+    <button class="local" id="status"><span class="dot"></span><span id="service">本地服务</span></button>
+  </div>
+</header>
+<main class="frame">
+  <section id="newPane">
+    <div class="title">
+      <div><h1>MIP → CP 实验台</h1><p>用 HiGHS 求解原始 MIP，对比 LLM 重构后 CP-SAT 的表现。</p></div>
+      <button id="pathsButton" class="outlined"><span data-icon="folder"></span>数据路径</button>
+    </div>
+    <div class="workspace">
+      <section class="card cases">
+        <div class="row apart">
+          <h2>选择算例 <small id="count"></small></h2>
+          <div class="switch" id="scope"><button data-value="benchmark" class="on">Benchmark</button><button data-value="collection">Collection</button></div>
+        </div>
+        <div class="tools">
+          <label class="finder"><span data-icon="search"></span><input id="search" type="search" placeholder="搜索算例名称或描述" aria-label="搜索算例"></label>
+          <button class="outlined" id="filter"><span data-icon="filter"></span><span id="filterName">全部优先级</span><span data-icon="down"></span></button>
+        </div>
+        <div class="row apart countbar">
+          <span id="matches"></span><button id="allResults" class="link">选中筛选结果</button>
+        </div>
+        <div class="scroll">
+          <table id="catalog">
+            <thead><tr><th><input type="checkbox" id="pageCheck" aria-label="选择本页"></th><th>算例名称</th><th>优先级</th><th class="num">变量</th><th class="num">约束</th><th>附加信息</th></tr></thead>
+            <tbody id="catalogBody"></tbody>
+          </table>
+        </div>
+        <div class="row apart pages">
+          <button class="link" id="clearSelection">清空选择</button>
+          <div class="row"><button id="prev" class="icon" aria-label="上一页"><span data-icon="left"></span></button><span id="pageNumber"></span><button id="next" class="icon" aria-label="下一页"><span data-icon="right"></span></button></div>
+        </div>
+      </section>
+      <form id="settings" class="card">
+        <h2>实验设置</h2>
+        <fieldset>
+          <legend>实验模式</legend>
+          <div class="switch" id="mode">
+            <button type="button" class="on" data-value="live">LLM 重构</button>
+            <button type="button" data-value="replay">复用模型</button>
+            <button type="button" data-value="baseline">仅基线</button>
+          </div>
+        </fieldset>
+        <div id="replayBlock" hidden><label>历史实验<select id="replay" aria-label="历史实验"></select></label><p id="replayHint"></p></div>
+        <div class="compare">
+          <div class="row apart"><strong id="pair">主要对照</strong><span id="pairTag">A / C</span></div>
+          <div class="engine"><b class="a">A</b><div>HiGHS <span>原始 MIP</span></div></div>
+          <div class="engine"><b id="rightKey" class="c">C</b><div>CP-SAT <span id="rightLabel">LLM 重构模型</span></div></div>
+          <label id="linearBlock" class="row apart"><span>附加线性 CP 基线（B）</span><input id="linear" class="toggle" type="checkbox" checked></label>
+        </div>
+        <div class="grid2">
+          <label>每组时限（秒）<input id="seconds" type="number" required min="1" value="600"></label>
+          <label>线程数<input id="workers" type="number" required min="1" value="1"></label>
+        </div>
+        <details id="connection">
+          <summary><span data-icon="plug"></span>模型连接<span id="connectionState" class="muted"></span></summary>
+          <label>接口地址<input id="baseUrl" type="url" placeholder="http://localhost:8000/v1" autocomplete="off"></label>
+          <label>模型名称<input id="model" placeholder="填写服务端的模型名"></label>
+          <label>API Key（可选）<input id="key" type="password" autocomplete="off" placeholder="仅用于本次请求"></label>
+          <label>接口格式<select id="wire"><option value="chat">Chat Completions</option><option value="responses">Responses</option></select></label>
+        </details>
+        <details id="advanced">
+          <summary><span data-icon="sliders"></span>高级设置</summary>
+          <div class="grid2">
+            <label>随机种子<input type="number" id="seed" min="0" max="2147483647" value="0" required></label>
+            <label>CP 搜索<select id="cpSearch"><option value="free">自由搜索</option><option value="default">后端默认</option></select></label>
+          </div>
+          <label>统计时间点（秒）<input id="checkpoints" placeholder="自动，或输入 15, 60, 300"></label>
+          <div id="liveFields">
+            <div class="grid2">
+              <label>修复次数上限<input type="number" id="repairs" min="0" required value="1"></label>
+              <label>请求超时（秒）<input type="number" id="llmTimeout" min="1" required value="180"></label>
+            </div>
+            <label>矩阵上下文<select id="context"><option value="summary">结构摘要与按需查询</option><option value="mps">加 MPS 摘录</option><option value="fzn">加 FlatZinc 摘录</option><option value="both">加 MPS 和 FlatZinc 摘录</option></select></label>
+          </div>
+          <label id="auditLabel">小规模枚举上限（0 为关闭）<input type="number" id="audit" min="0" value="0"></label>
+        </details>
+        <div class="launch">
+          <div class="row apart"><span id="selected"></span><span class="muted" id="groups"></span></div>
+          <p class="error" id="formError" role="alert"></p>
+          <button type="submit" class="primary" id="start"><span data-icon="play"></span>开始实验</button>
+        </div>
+      </form>
+    </div>
+  </section>
+  <section id="historyPane" hidden>
+    <div class="title"><h1>实验记录</h1><button id="refresh" class="outlined"><span data-icon="refresh"></span>刷新</button></div>
+    <div class="history"><aside class="card" id="runList"></aside><section class="card" id="report"></section></div>
+  </section>
+</main>
+<dialog id="paths"><form id="pathForm">
+  <h2>数据路径</h2><p>路径相对于仓库目录，可使用同级的 data 文件夹。</p>
+  <label>索引 CSV 或 ZIP<input id="index" required></label>
+  <label>算例目录<input id="instances" required></label>
+  <label>建模文件目录或 ZIP（可选）<input id="models"></label>
+  <label>官方参考值 .solu（可选）<input id="solu"></label>
+  <div class="actions"><button type="button" data-close>取消</button><button class="primary">应用并刷新</button></div>
+</form></dialog>
+<dialog id="tiersDialog">
+  <h2>筛选优先级</h2><div id="tierOptions"></div>
+  <div class="actions"><button id="resetTiers" class="link">重置</button><button data-close>取消</button><button id="applyTiers" class="primary">应用筛选</button></div>
+</dialog>
+<dialog id="info"><div id="infoBody"></div><div class="actions"><button class="outlined" data-close>关闭</button></div></dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

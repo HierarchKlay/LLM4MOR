@@ -96,8 +96,10 @@ class LLMClient:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", "replace")[:500]
-            raise LLMHTTPError(e.code, body) from e
+            body = e.read().decode("utf-8", "replace")
+            if self.api_key:
+                body = body.replace(self.api_key, "[redacted]")
+            raise LLMHTTPError(e.code, body[:500]) from e
         except json.JSONDecodeError as e:
             raise LLMRequestError('LLM API returned invalid JSON: ' + str(e), retryable=True) from e
         except (urllib.error.URLError, TimeoutError) as e:

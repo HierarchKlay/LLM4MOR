@@ -12,6 +12,15 @@ EXAMPLE = Path(__file__).resolve().parents[1] / 'example' / 'mip_to_cp'
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_primary_defaults_and_invalid_group_selections(self):
+        base = ['run', str(EXAMPLE / 'choice.mps'), '--output', 'unused']
+        args = interface().parse_args(base)
+        self.assertEqual((args.seconds, args.repairs, args.matrix_context), (600, 1, 'summary'))
+        for flags in (['--skip-linear'], ['--matrix-context', 'mps'],
+                      ['--live', '--skip-linear', '--matrix-context', 'fzn']):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                execute(interface().parse_args(base + flags))
+
     def test_invalid_resources_rejected_before_any_solver(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = ['run', str(EXAMPLE / 'choice.mps'), '--output', str(Path(tmp) / 'never')]

@@ -1,0 +1,139 @@
+import csv
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from mip_to_cp.__main__ import interface
+from mip_to_cp.web import Dashboard, make_server
+
+
+class DashboardTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        self.repo = self.work / 'project'
+        self.repo.mkdir()
+        data = self.work / 'data' / 'miplib2017'
+        index = data / 'index' / 'MIPLIB2017_index.csv'
+        self.instances = data / 'instances'
+        index.parent.mkdir(parents=True)
+        self.instances.mkdir()
+        (self.instances / 'choice.mps').touch()
+        fields = ['实例', 'Benchmark_v2', '有建模源码或同族模板', '可由AMPL读取', 'AMPL有对应实例数据',
+                  '有MiniZinc源码', '有问题描述', '二元变量数', '一般整数变量数', '连续变量数', '约束数']
+        with index.open('w', newline='', encoding='utf-8') as stream:
+            writer = csv.writer(stream)
+            writer.writerow(fields)
+            for name in ('choice', 'missing'):
+                writer.writerow([name, 1, 0, 0, 0, 0, 0, 3, 0, 0, 1])
+        self.app = Dashboard(self.repo)
+
+    def test_catalog_and_scoped_paths(self):
+        self.assertTrue(self.app.config()['exists']['index'])
+        rows = self.app.catalog({})['rows']
+        self.assertEqual([r['available'] for r in rows], [True, False])
+        catalog_only = self.app.catalog({'instances': '../not-installed'})
+        self.assertIn('warning', catalog_only)
+        self.assertFalse(any(row['available'] for row in catalog_only['rows']))
+        with self.assertRaises(ValueError):
+            self.app.catalog({'instances': '../../outside'})
+        with self.assertRaises(ValueError):
+            self.app.detail('../outside')
+        with self.assertRaises(ValueError):
+            self.app.start(dict(mode='baseline', names=['missing']))
+
+    def test_server_never_returns_key_or_reuses_it_on_another_endpoint(self):
+        params = dict(mode='live', names=['choice'], cp_search='default', seconds=20, seed=5,
+                      checkpoints=[2, 10], skip_linear=True, matrix_context='mps')
+        with patch.dict(os.environ, {'LLM_BASE_URL': 'http://localhost:8000/v1',
+                                     'LLM_API_KEY': 'test-secret', 'LLM_MODEL': 'test-model'}):
+            self.assertNotIn('test-secret', json.dumps(self.app.config()))
+            cmd, env, _ = self.app._command(params, self.app.runs / 'new')
+            self.assertNotIn('test-secret', ' '.join(cmd))
+            args = interface().parse_args(cmd[cmd.index('mip_to_cp') + 1:])
+            self.assertTrue(args.live and args.skip_linear)
+            self.assertEqual((args.names, args.matrix_context, args.checkpoints), (['choice'], 'mps', [2, 10]))
+            self.assertEqual(env['LLM_API_KEY'], 'test-secret')
+            params['base_url'] = 'http://localhost:8200/v1'
+            _, env, _ = self.app._command(params, self.app.runs / 'new')
+            self.assertFalse(env.get('LLM_API_KEY') or env.get('OPENAI_API_KEY'))
+            params['matrix_context'] = 'both'
+            with self.assertRaises(ValueError):
+                self.app._command(params, self.app.runs / 'new')
+
+    def test_history_and_single_or_batch_replay(self):
+        root = self.app.runs / 'old'
+        root.mkdir()
+        report = dict(instance='choice', groups={'C': {}}, status='COMPLETED')
+        (root / 'report.json').write_text(json.dumps(report))
+        params = dict(mode='replay', names=['choice'], replay_from='old')
+        cmd, _, _ = self.app._command(params, self.app.runs / 'new')
+        self.assertIn('run', cmd)
+        self.assertEqual(self.app.case('old', 'choice'), report)
+        (root / 'choice').mkdir()
+        (root / 'report.json').rename(root / 'choice' / 'report.json')
+        (root / 'batch.json').write_text(json.dumps({'cases': [report]}))
+        cmd, _, _ = self.app._command(params, self.app.runs / 'new')
+        self.assertIn('batch', cmd)
+        self.assertEqual(self.app.history()['runs'][0]['completed'], 1)
+        self.assertEqual(self.app.case('old', 'choice'), report)
+
+    def test_same_origin_http_and_background_cli(self):
+        server = make_server(0, self.repo)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        base = f'http://127.0.0.1:{server.server_port}'
+        for header in ({'Origin': 'https://example.org'}, {'Host': 'example.org'}):
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(Request(base + '/api/config', headers=header), timeout=5)
+            with denied.exception as response:
+                self.assertEqual(response.code, 403)
+        with urlopen(base + '/api/catalog', timeout=5) as response:
+            self.assertEqual(len(json.load(response)['rows']), 2)
+        with self.assertRaises(HTTPError) as invalid:
+            urlopen(base + '/api/runs', data=b'{}', timeout=5)
+        with invalid.exception as response:
+            self.assertEqual(response.code, 400)
+        command = [sys.executable, '-c', 'print("test-key")']
+        with patch.object(server.app, '_command', return_value=(command, {**os.environ, 'LLM_API_KEY': 'test-key'}, 1)):
+            request = Request(base + '/api/runs', data=b'{}', headers={'Content-Type': 'application/json'})
+            with urlopen(request, timeout=5) as response:
+                run_id = json.load(response)['id']
+            server.app.watcher.join(5)
+        with urlopen(base + '/api/runs/' + run_id, timeout=5) as response:
+            detail = json.load(response)
+            self.assertEqual(detail['status'], 'completed')
+            self.assertEqual(detail['log'].strip(), '***')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux process-tree cleanup')
+    def test_stop_closes_independent_solver_session(self):
+        # The simulated solver inherits the output pipe, just like a nested CLI
+        # process. The reader can only finish after the entire tree has exited.
+        script = ('import subprocess, sys, time; '
+                  'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"], '
+                  'start_new_session=True); print("ready", flush=True); time.sleep(15)')
+        with patch.object(self.app, '_command', return_value=([sys.executable, '-c', script], os.environ, 1)):
+            run_id = self.app.start({})['id']
+            try:
+                with self.assertRaises(ValueError):
+                    self.app.start({})
+                deadline = time.monotonic() + 4
+                while not self.app.detail(run_id)['log'] and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertIn('ready', self.app.detail(run_id)['log'])
+            finally:
+                self.app.stop(run_id)
+        self.assertFalse(self.app.watcher.is_alive())
+        self.assertEqual(self.app.history()['runs'][0]['status'], 'stopped')

@@ -15,6 +15,46 @@ _FLAGS = {"benchmark": "Benchmark_v2", "has_source": "有建模源码或同族�
           "has_reference_mzn": "有MiniZinc源码", "has_description": "有问题描述"}
 
 
+SUBTIERS = {
+    "P1a": "AMPL 模型、实例数据和问题描述",
+    "P1b": "AMPL 模型和实例数据",
+    "P2a": "可直接匹配实例的模型，缺配套数据",
+    "P2b": "AMPL 或 MathProg 同族模板",
+    "P2c": "其他建模源码和问题描述",
+    "P2d": "其他建模源码",
+    "P2e": "仅定位到源码压缩包",
+    "P3a": "问题描述和独立实例数据",
+    "P3b": "较长的问题描述",
+    "P3c": "简短的问题描述",
+    "P3d": "仅独立实例数据",
+    "P4": "仅 MPS 矩阵",
+}
+
+
+def _subtier(row):
+    if row["tier"] == "P1":
+        return "P1a" if row["has_description"] else "P1b"
+    if row["tier"] == "P2":
+        files = [path.strip().lower() for path in row["source_location"].split("|") if path.strip()]
+        if files and all(path.endswith((".zip", ".tar.gz", ".tgz")) for path in files):
+            return "P2e"
+        match = row["source_match"].lower()
+        if match.startswith(("matching model and mps", "instance named model", "matching neos submission")):
+            return "P2a"
+        if row["has_ampl"]:
+            return "P2b"
+        return "P2c" if row["has_description"] else "P2d"
+    if row["tier"] == "P3":
+        if row["has_instance_data"]:
+            return "P3a" if row["has_description"] else "P3d"
+        # Length is a reproducible proxy, not a semantic quality estimate.
+        description = row["description"]
+        if len(re.findall(r"[A-Za-z]+", description)) >= 12 or len(re.findall(r"[一-鿿]", description)) >= 24:
+            return "P3b"
+        return "P3c"
+    return "P4"
+
+
 @contextmanager
 def _open_index(path):
     """Open the published CSV or the index member of its offline bundle."""
@@ -45,8 +85,8 @@ def catalog_rows(index: Path, scope: str) -> list[dict]:
     another MIP source or a family template. P3 has a description, a separate
     data file, or both. P4 has only the matrix under the blind protocol. Expert
     MiniZinc models are held out throughout; a separately indexed .dzn counts
-    independently. Within tiers prefer more of these two kinds of evidence,
-    then fewer variables, fewer constraints and instance name. These flags are
+    independently. Within subtiers prefer more types of evidence, then fewer
+    variables, fewer constraints and instance name. These flags are
     catalog metadata: a run may lack the archive or filter a file's contents.
     """
     if scope not in ("benchmark", "collection"):
@@ -62,6 +102,8 @@ def catalog_rows(index: Path, scope: str) -> list[dict]:
             name = (raw["实例"] or "").strip()
             if not name or name in seen:
                 raise ValueError(f"Missing or duplicate instance at CSV line {reader.line_num}: {name!r}")
+            if name in (".", "..") or any(c in name for c in ("/", "\\", ":", "\0")):
+                raise ValueError(f"Invalid instance name in catalog: {name!r}")
             seen.add(name)
             row = {"instance": name}
             for key, column in _COUNTS.items():
@@ -82,6 +124,8 @@ def catalog_rows(index: Path, scope: str) -> list[dict]:
                 part.strip().lower().endswith((".dzn", ".dat", ".dzn.gz", ".dat.gz"))
                 for part in data_note.split("|")
             )
+            description = _description(raw) if row["has_description"] else ""
+            row["has_description"] = bool(description)
             if row["ampl_with_data"]:
                 tier, reason = "P1", "AMPL-readable model and matching instance data"
             elif row["has_ampl"] or (row["has_source"] and not row["has_reference_mzn"]):
@@ -96,14 +140,42 @@ def catalog_rows(index: Path, scope: str) -> list[dict]:
                 tier, reason = "P4", "MPS only"
             row.update(tier=tier, tier_reason=reason, has_instance_data=has_data,
                        language=raw.get("源码语言", ""),
-                       description=_description(raw) if row["has_description"] else "",
-                       group=raw.get("官网模型组", ""), source_location=raw.get("源码在models.zip中的位置", ""),
+                       description=description, source_match=raw.get("源码匹配依据") or "",
+                       group=raw.get("官网模型组", ""), source_location=raw.get("源码在models.zip中的位置") or "",
                        data_note=data_note, url=raw.get("官网实例页", ""))
+            row["subtier"] = _subtier(row)
+            row["subtier_reason"] = SUBTIERS[row["subtier"]]
             result.append(row)
     return sorted(result, key=lambda r: (
-        r["tier"], -(r["has_instance_data"] + r["has_description"]), r["binaries"] + r["integers"],
+        r["subtier"], -(r["has_instance_data"] + r["has_description"]), r["binaries"] + r["integers"],
         r["constraints"], r["instance"],
     ))
+
+
+def select_rows(index, scope, *, tiers=None, names=None, limit=None):
+    """Filter by scope and tier, then preserve the requested order for named cases."""
+    if limit is not None and limit < 1:
+        raise ValueError("--limit must be positive")
+    valid = {tier.lower(): tier for tier in (*SUBTIERS, "P1", "P2", "P3")}
+    requested = set()
+    for tier in tiers or ():
+        key = tier.strip().lower()
+        if key not in valid:
+            raise ValueError(f"Unknown priority {tier!r}. Choose from {', '.join(valid.values())}")
+        requested.add(valid[key])
+    rows = catalog_rows(index, scope)
+    if requested:
+        rows = [r for r in rows if r["tier"] in requested or r["subtier"] in requested]
+    if names is not None:
+        selected = list(dict.fromkeys(name.strip() for name in names))
+        if not selected or "" in selected:
+            raise ValueError("Choose at least one nonempty instance name")
+        by_name = {row["instance"]: row for row in rows}
+        missing = [name for name in selected if name not in by_name]
+        if missing:
+            raise ValueError(f"Unknown or outside pure-integer {scope} and priority filters: {', '.join(missing)}")
+        rows = [by_name[name] for name in selected]
+    return rows[:limit]
 
 
 # Limits include truncation markers. The first requested files take priority.
@@ -142,9 +214,22 @@ _MZN_SOURCE = re.compile(
 _TRUNCATED = "\n[TRUNCATED: only a prefix of this file is included]"
 
 
+def looks_like_answer(text: str) -> bool:
+    """Apply the answer filter used for supplemental text and optional raw samples."""
+    return _ANSWER.search(text) is not None
+
+
 def _description(raw):
-    text = raw.get("中文问题简介") or raw.get("官网简介开头", "")
-    return "" if _ANSWER.search(text) else text
+    # Keep both the translated description and the usually longer source excerpt.
+    # Remove historical solver performance and provenance boilerplate before ranking.
+    parts = []
+    for key in ("中文问题简介", "官网简介开头"):
+        text = (raw.get(key) or "").strip()
+        text = re.split(r"\b(?:(?:reported |the problem was )?solved\b|imported from miplib)", text,
+                        maxsplit=1, flags=re.I)[0].strip()
+        if text and text not in parts and not looks_like_answer(text) and not _MZN_SOURCE.search(text):
+            parts.append(text)
+    return "\n".join(parts)
 
 
 def load_evidence(files: list[Path], *, allow_reference_mzn: bool = False) -> dict[str, str]:
@@ -173,7 +258,7 @@ def load_evidence(files: list[Path], *, allow_reference_mzn: bool = False) -> di
             break
         with path.open(encoding="utf-8-sig", errors="replace") as src:
             content = src.read(budget + 1)
-        if "\0" in content or _ANSWER.search(content) or (not allow_reference_mzn and _MZN_SOURCE.search(content)):
+        if "\0" in content or looks_like_answer(content) or (not allow_reference_mzn and _MZN_SOURCE.search(content)):
             continue
         if len(content) > budget:
             content = content[:budget - len(_TRUNCATED)] + _TRUNCATED
