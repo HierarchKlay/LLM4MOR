@@ -10,7 +10,7 @@
 
 ## 1. 打开本地实验页面
 
-按 Ubuntu 办公机的目录布局，在终端执行以下命令。
+个人 MacBook 可先用 [Mac 试跑指南](mac-setup.md) 和内置示例测试，无需准备完整数据集。按 Ubuntu 办公机的目录布局，在终端执行以下命令。
 
 ```bash
 cd ~/Work/LLM4MOR-feat-mip-to-cp-minizinc
@@ -23,6 +23,7 @@ mipcp web
 1. **新建实验**。核对索引和实例目录，选 Benchmark 或 Collection。可按优先级缩小范围，再勾选任意多个算例。
 2. **设置实验**。首次测试可选 `academictimetablesmall`，配置内部模型服务并运行 LLM 重构。已有历史候选时可以复用模型。默认每组 600 秒、一个 worker、种子 0。只关心 A/C 时可跳过 B 的求解。
 3. **实验记录**。查看进度、逐例状态和统计。展开单例，对照首解时间、各时点目标值、回验与修复记录。实验文件保存在仓库的 `runs/` 下。
+4. **经验库**。完成含 C 组的实验后，按主题、算例或错误信息查看和导出[赛后经验](#lessons)。
 
 | 本地内容 | 默认位置 |
 |---|---|
@@ -53,9 +54,11 @@ flowchart TD
     verify --> reference
     failed --> reference
     reference --> metrics["按预算统计 A/C，另列 B"]
+    metrics --> report["写入实验报告并结束计时"]
+    report --> notes["离线整理经验，待人工复核"]
 ```
 
-在线重构包含反馈循环。候选格式、编译、原始变量投影、原行可行性或目标重算出错，以及与已验证基线相矛盾、小域审计失败时，程序向 LLM 反馈诊断，要求重新提交完整模型。默认 `--repairs 1`，即首次生成后最多再修复一次。`--repairs 0` 保留验证，只记录错误。每轮的错误信息可在 `report.json` 的 `attempts` 里查看 `failure_reason` 和 `repair_requested`。单纯限时返回 `UNKNOWN` 不触发改写。固定候选和冻结复跑均无需调用模型服务。
+在线重构包含反馈循环。候选格式、编译、原始变量投影、原行可行性或目标重算出错，以及与已验证基线相矛盾、小域审计失败时，程序向 LLM 反馈诊断，要求重新提交完整模型。默认 `--repairs 1`，即首次生成后最多再修复一次。`--repairs 0` 保留验证，只记录错误。每轮的错误信息可在 `report.json` 的 `attempts` 里查看 `failure_reason` 和 `repair_requested`。单纯限时返回 `UNKNOWN` 不触发改写。固定候选和冻结复跑均无需调用模型服务。鉴权、限额和网络错误不会作为建模错误发给 LLM 修复。
 
 参考值只参与事后评价。若配置了官方 checker，各组最终提交的解还要通过原 MPS 的整数性、行约束和目标检查。一次成功回验能确认对应赋值合法。判断模型整体的等价性还需核对论证或审计证据。
 
@@ -93,7 +96,7 @@ P3b 的长度门槛为整理后的描述至少含 12 个英文单词或 24 个�
 mipcp catalog ../data/miplib2017/index/MIPLIB2017_index.csv --tiers P1 P2a
 ```
 
-**运行单例**。已配置 `LLM_BASE_URL` 和 `LLM_MODEL` 时可直接运行。服务需要鉴权时使用 `LLM_API_KEY` 或 `OPENAI_API_KEY`。Responses API 可加 `--wire-api responses`。
+**运行单例**。已配置 `LLM_BASE_URL` 和 `LLM_MODEL` 时可直接运行。内网服务使用 `LLM_API_KEY`。原生 OpenAI 接口使用 `OPENAI_API_KEY`，地址为 `https://api.openai.com/v1`，使用 Responses 时加 `--wire-api responses`。
 
 ```bash
 mipcp run ../data/miplib2017/instances/academictimetablesmall.mps.gz \
@@ -209,3 +212,24 @@ mipcp run ../data/miplib2017/instances/academictimetablesmall.mps.gz \
 ```bash
 MIPCP_MINIZINC=../tools/mipcp-deps-py314-amd64/minizinc/bin/minizinc python3 -m unittest discover -s tests -v
 ```
+
+<a id="lessons"></a>
+
+## 6. 经验归档与实验隔离
+
+**同一次改写可以用自己的验解反馈。其他算例和之前的实验不会为当前生成提供经验。** 同一个算例的新一轮独立实验也会从空白的对话开始。选择「复用模型」时，程序核对指定旧候选和数据的指纹，直接复测，不请求 LLM。
+
+含 C 组的单例保存 `report.json` 后，本地程序从各轮的建模理由、映射说明、错误和计时结果整理复核建议。这个步骤不调用模型、不读取旧经验，不计入求解时间或生成时间。只运行 A/B、读入失败和未产生 C 组记录的实例不会生成经验。旧版实验不会自动补写。
+
+| 内容 | 存放位置 |
+|---|---|
+| 每次单例的可读记录 | `runs/<实验目录>/lessons/README.md` |
+| 批量实验中每个算例的可读记录 | `runs/<实验目录>/<算例名>/lessons/README.md` |
+| 结构化记录 | 同一目录的 `lessons.json` |
+| 统一查看 | 网页「经验库」支持搜索、主题筛选、打开原实验和导出筛选后的 JSON |
+
+例如选择变量的投影将等号写成了不等号，原 MPS 的恰选一行可能收到两个 1。修复后，经验页会列出前后投影说明、违反的原始行、回验结果以及后续应核对的条件。只有已记录的信息会显示。主题由本地规则从错误及模型说明中提取，可能漏标或误标。所有条目均为待复核草稿，一次通过的回验不足以证明模型等价。
+
+**防止跨实验使用。** 附件读取器过滤实验输出目录、经验目录和归档标记，包含文件改名、符号链接和建模压缩包的常见情况。在线请求只使用固定提示词、本例的输入资料及当前尝试链的查询和错误。系统提示词的 SHA-256 记录在 `protocol.system_prompt_sha256`，原始请求留在当前算例的 `C-structured/llm/`。网页的经验检索与模型请求互相独立。原生 Responses 请求关闭响应存储，不传旧会话 ID。程序无法辨认人工摘录后去掉归档标记的经验，请勿将它们放入描述或建模资料。
+
+**下一轮研究。** 本轮冻结提示词和测试集。后续若采用人工复核后的经验，可在独立分支建立有版本号的提示词，划分独立测试集并重新跑对照。不要把经验来自的算例或同族变体当成未见测试数据。导出资料可能含有问题描述或模型片段，分享前请复核。

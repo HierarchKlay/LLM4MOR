@@ -15,6 +15,7 @@ const state = {
   report:null, generation:0, poll:null, replayNames:null, error:''
 };
 const icons = {
+  book:'M12 6C8 4 5 4 2 5v14c3-1 6-1 10 1 4-2 7-2 10-1V5c-3-1-6-1-10 1v14',
   grid:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
   history:'M3 11a9 9 0 1 1 2 7M3 4v7h6M12 7v5l3 2',
   folder:'M3 5h7l2 2h9v13H3zM3 10h18',
@@ -118,6 +119,16 @@ function setSelected(rows, selected) {
 }
 async function loadCatalog() {
   const version = ++state.generation;
+  const demo = state.scope === 'demo';
+  $('demoHelp').hidden = !demo;
+  $('filter').disabled = demo;
+  if (demo) {
+    state.filteredTiers = [];
+    $('search').value = '';
+  } else if (state.savedBudget) {
+    for (const [id,value] of Object.entries(state.savedBudget)) $(id).value=value;
+    state.savedBudget=null;
+  }
   state.rows = [];
   state.page = 0;
   state.selected.clear();
@@ -129,6 +140,7 @@ async function loadCatalog() {
     if (version !== state.generation) return;
     state.rows = result.rows;
     state.tiers = result.tiers;
+    if (demo && state.mode !== 'replay') state.selected.add('choice');
     if (result.warning) showError(result.warning);
     state.error = '';
   } catch (error) {
@@ -186,6 +198,14 @@ $('scope').onclick = event => {
   switchControl('scope', scope);
   loadCatalog();
 };
+$('demoDefaults').onclick = () => {
+  state.savedBudget ??= Object.fromEntries(['seconds','workers','audit','checkpoints'].map(k=>[k,$(k).value]));
+  $('seconds').value = '30';
+  $('workers').value = '1';
+  $('audit').value = '8';
+  $('checkpoints').value = '';
+  setSelected(state.rows, true);
+};
 $('search').oninput = () => { state.page = 0; showRows(); };
 $('prev').onclick = () => { state.page--; showRows(); };
 $('next').onclick = () => { state.page++; showRows(); };
@@ -216,6 +236,10 @@ $('pathForm').onsubmit = event => {
   event.preventDefault();
   for (const key of paths) state.paths[key] = $(key).value.trim();
   $('paths').close();
+  if (state.scope==='demo') {
+    state.scope='benchmark';
+    switchControl('scope', state.scope);
+  }
   loadCatalog();
 };
 for (const button of document.querySelectorAll('[data-close]')) {
@@ -266,6 +290,13 @@ function updateMode() {
   $('formError').textContent = '';
   const connected = $('baseUrl').value.trim() && $('model').value.trim();
   $('connectionState').textContent = connected ? '已填写' : '待设置';
+  const base = $('baseUrl').value.trim().replace(/\/+$/, '');
+  const official = base===state.config?.openai?.base_url;
+  $('externalNotice').hidden = !official;
+  const saved = official ? state.config.openai.has_api_key : base && base===state.config?.base_url && state.config.has_api_key;
+  $('keyLabel').textContent = official && !saved ? 'OpenAI API Key（必填）' : 'API Key（可选）';
+  $('key').required = Boolean(official && !saved && live);
+  $('key').placeholder = saved ? '已配置对应接口密钥' : '仅用于本次实验';
   counts();
 }
 async function chooseMode(mode, replayId) {
@@ -289,6 +320,16 @@ $('mode').onclick = event => {
 };
 $('replay').onchange = () => changeReplay().catch(showError);
 for (const key of ['linear','context','baseUrl','model']) $(key).oninput = updateMode;
+$('baseUrl').addEventListener('input', () => { $('key').value=''; });
+$('openai').onclick = () => {
+  const preset=state.config.openai;
+  if ($('baseUrl').value.trim() !== preset.base_url) $('key').value='';
+  $('baseUrl').value=preset.base_url;
+  $('model').value=preset.model;
+  $('wire').value=preset.wire_api;
+  updateMode();
+  if (!preset.has_api_key) $('key').focus();
+};
 $('settings').addEventListener('invalid', event => {
   const panel = event.target.closest('details');
   if (panel) panel.open = true;
@@ -494,8 +535,9 @@ function drawReport(job) {
   if ($('repeat')) $('repeat').onclick=async()=>{
     showNew();
     const names = rows.filter(canReplay).map(row=>row.instance);
-    if (state.scope!=='collection' && names.some(name=>!state.rows.some(row=>row.instance===name))) {
-      state.scope='collection';
+    const demo = state.config.demo && names.length===1 && names[0]==='choice';
+    if (demo || names.some(name=>!state.rows.some(row=>row.instance===name))) {
+      state.scope=demo?'demo':'collection';
       switchControl('scope',state.scope);
       await loadCatalog();
     }
@@ -527,6 +569,8 @@ $('report').addEventListener('click', async event=>{
 });
 let renderVersion = 0;
 async function showHistory() {
+  $('lessonsPane').hidden=true;
+  $('lessonsTab').classList.remove('on');
   $('newPane').hidden=true;
   $('historyPane').hidden=false;
   $('newTab').classList.remove('on');
@@ -551,6 +595,8 @@ async function showHistory() {
 function showNew() {
   ++renderVersion;
   clearTimeout(state.poll);
+  $('lessonsPane').hidden=true;
+  $('lessonsTab').classList.remove('on');
   $('newPane').hidden=false;
   $('historyPane').hidden=true;
   $('newTab').classList.add('on');
@@ -573,15 +619,99 @@ $('runList').onclick=event=>{
 $('newTab').onclick=showNew;
 $('refresh').onclick=$('historyTab').onclick=showHistory;
 $('status').onclick=()=>{state.runId=state.active;showHistory();};
+
+// Only this review tab requests cards. No generation payload uses this data.
+const topicNames = {
+  overhead:'建模开销抵消提速',
+  repaired:'修复后通过',request:'接口异常',generation:'生成错误',execution:'编译或求解错误',
+  projection_row:'原约束违反',projection_domain:'原变量域',objective:'目标重算',checker:'官方验解',
+  projection:'解映射',channel:'指示变量',conflict:'基线矛盾',audit:'审计失败',reference_conflict:'参考值矛盾',
+  unresolved:'未决',unchanged:'模型未变',optimality_only:'保最优值',feasible_set:'保可行域',
+  choice:'选择变量',cardinality:'计数约束',identity:'恒等映射',scheduling:'排程',circuit:'回路',all_different:'全异约束'
+};
+let lessonItems = [];
+const topicName = tag => Object.hasOwn(topicNames,tag) ? topicNames[tag] : tag;
+function selectedLessons() {
+  const query = $('findLesson').value.trim().toLowerCase();
+  const topic = $('topic').value;
+  return lessonItems.filter(item => (!topic || item.card.tags.includes(topic)) &&
+    (!query || JSON.stringify(item).toLowerCase().includes(query) ||
+      item.card.tags.some(t=>topicName(t).includes(query))));
+}
+function renderLessons() {
+  const visible=selectedLessons();
+  $('exportLessons').disabled=!visible.length;
+  $('lessonCount').textContent=`共 ${lessonItems.length} 条 · 显示 ${visible.length} 条 · 均待人工复核`;
+  $('lessonList').innerHTML=visible.map(({run_id,card,path,created})=>{
+    const tags=card.tags.map(tag=>`<span class="badge ${tag==='repaired'?'completed':'stopped'}">${escapeHTML(topicName(tag))}</span>`).join('');
+    const rounds=card.attempts.map(a=>{
+      const fields = [['本轮变化',a.change],['建模理由',a.justification],['解映射',a.mapping],['诊断',a.diagnostic]];
+      return `<div class="trial"><strong>第 ${Number(a.attempt)} 轮 · ${label(a.status)} · 回验 ${escapeHTML(a.verification)}</strong>
+        ${fields.filter(([,v])=>v).map(([k,v])=>`<p><b>${k}</b>　${escapeHTML(v)}</p>`).join('')}</div>`;
+    }).join('');
+    const source={live_llm:'在线生成',frozen_run:'冻结复测',supplied_candidate:'指定候选'}[card.candidate_source]||'历史实验';
+    const advice=card.recommendations.map(note=>`<li>${escapeHTML(note)}</li>`).join('');
+    const stamp=new Date(created*1000).toLocaleString('zh-CN');
+    return `<details><summary><span>${escapeHTML(card.instance)}<small>${escapeHTML(source)} · ${card.attempts.length} 轮 · ${stamp}</small></span>${tags}</summary>
+      ${card.provenance?.model?`<p>模型 ${escapeHTML(card.provenance.model)} · 时限 ${seconds(card.provenance.seconds)} · 线程 ${fmt(card.provenance.workers)}</p>`:''}
+      <p>${escapeHTML(card.summary)}</p>${rounds}
+      ${advice?`<h3>后续复核建议</h3><ul>${advice}</ul>`:''}
+      <p>runs/${escapeHTML(path)}</p>
+      <button class="link" data-review="${escapeHTML(run_id)}">打开原实验记录</button></details>`;
+  }).join('') || '<div class="empty">没有匹配的经验。完成一次含 C 组的实验后，归档会出现在这里。</div>';
+}
+$('lessonList').onclick=event=>{
+  if (!event.target.dataset.review) return;
+  state.runId=event.target.dataset.review;
+  showHistory();
+};
+$('findLesson').oninput=$('topic').onchange=renderLessons;
+$('exportLessons').onclick=()=>{
+  const bundle={artifact_type:'mipcp_postrun_lessons',items:selectedLessons()};
+  const link=document.createElement('a');
+  const url=URL.createObjectURL(new Blob([JSON.stringify(bundle,null,2)],{type:'application/json'}));
+  link.href=url;
+  link.download='mipcp-lessons.json';
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
+$('lessonsTab').onclick=async()=>{
+  const version=++renderVersion;
+  clearTimeout(state.poll);
+  $('newPane').hidden=$('historyPane').hidden=true;
+  $('newTab').classList.remove('on');
+  $('historyTab').classList.remove('on');
+  $('lessonsTab').classList.add('on');
+  $('lessonsPane').hidden=false;
+  $('lessonList').textContent='正在读取已完成的归档…';
+  $('exportLessons').disabled=true;
+  try {
+    const {items}=await api('lessons');
+    if (version!==renderVersion) return;
+    lessonItems=items.filter(({card})=>[card.tags,card.attempts,card.recommendations].every(Array.isArray));
+    const old=$('topic').value;
+    const topics=[...new Set(lessonItems.flatMap(({card})=>card.tags))];
+    $('topic').innerHTML='<option value="">全部主题</option>'+topics.map(tag=>
+      `<option value="${escapeHTML(tag)}">${escapeHTML(topicName(tag))}</option>`).join('');
+    if (topics.includes(old)) $('topic').value=old;
+    renderLessons();
+  } catch(e) { $('lessonList').textContent=e.message; }
+};
 async function init() {
   const config=await api('config');
+  state.config=config;
   state.tiers=config.tiers;
+  $('demo').hidden=!config.demo;
+  if (config.demo && (!config.exists.index || !config.exists.instances)) {
+    state.scope='demo';
+    switchControl('scope',state.scope);
+  }
   for (const k of paths) {
     state.paths[k]=(config.exists[k]||['index','instances'].includes(k)) ? config[k] : '';
   }
   $('baseUrl').value=config.base_url || '';
   $('model').value=config.llm_model || '';
-  if (config.has_api_key && config.base_url) $('key').placeholder='已配置默认接口密钥';
+  if (config.base_url===config.openai.base_url) $('wire').value=config.openai.wire_api;
   updateMode();
   await Promise.all([loadCatalog(),checkActive()]);
 }

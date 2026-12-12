@@ -13,7 +13,8 @@ from pathlib import Path
 from llm_client import LLMRequestError
 from .audit import audit
 from .checker import check_original, write_miplib_solution
-from .generate import generate, matrix_evidence, validate_candidate
+from .generate import SYSTEM, generate, matrix_evidence, validate_candidate
+from .lessons import archive_lessons
 from .lookup import lookup
 from .mip_baseline import solve_mip
 from .mps import read_mps, UnsupportedModel
@@ -138,9 +139,20 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
                   evidence=_evidence_metadata(evidence),
                   input_mode='reference_allowed' if options.allow_reference_mzn else 'blind',
                   workers=options.workers, limit_seconds=options.seconds)
+    report['protocol']['lessons'] = 'post_run_only'
+    if client is not None:
+        report['protocol']['system_prompt_sha256'] = hashlib.sha256(SYSTEM.encode('utf-8')).hexdigest()
+        report['protocol']['wire_api'] = getattr(client, 'wire_api', None)
+
     def finish(status):
         report.update(status=status, elapsed_seconds=round(time.monotonic() - started, 6))
         save_json(output / 'report.json', report)
+        # Reporting is a one-way sink. Never send a lesson to this or any later request.
+        if 'C' in groups:
+            try:
+                archive_lessons(report, output)
+            except (OSError, ValueError, TypeError) as exc:
+                print(f'经验归档失败，实验报告已保留。{exc}', flush=True)
         return report
 
     def stage(message):
@@ -258,7 +270,14 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
                                 or run.get('diagnostic') or 'Candidate failed validation')
                 else:
                     feedback = None
-            except (OSError, ValueError, LLMRequestError) as exc:
+            except LLMRequestError as exc:
+                # Network and authorization errors are not modeling mistakes. Never
+                # pass an HTTP response body back to the model as repair evidence.
+                run.update(status='ERROR', diagnostic=str(exc), failure_reason=str(exc)[:4000],
+                           repair_requested=False, generation_seconds=round(time.monotonic() - begin, 6))
+                feedback = None
+                stage('C · 模型服务请求失败，请检查接口、权限或限额')
+            except (OSError, ValueError) as exc:
                 if client is not None and preparing_candidate:
                     generation = round(time.monotonic() - begin, 6)
                 run.update(status='ERROR', diagnostic=str(exc), generation_seconds=generation)

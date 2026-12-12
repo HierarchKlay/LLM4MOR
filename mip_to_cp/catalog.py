@@ -183,7 +183,8 @@ _FILE_CHARS = 12000
 _TOTAL_CHARS = 32000
 _ALLOWED = {".md", ".txt", ".lp", ".mod", ".dat", ".dzn", ".py", ".cpp",
             ".zpl", ".sas", ".smp", ".magma"}
-_OUTPUT_DIRS = {"solution", "solutions", "results", "outputs", "output"}
+_OUTPUT_DIRS = {"solution", "solutions", "results", "outputs", "output", "lessons",
+                "runs", "c-structured", "a-native", "b-linear"}
 _OUTPUT_NAME = re.compile(
     r"(?:^|[^a-z0-9])(?:sol|solu|solutions?|outputs?|results?|answers?|incumbents?|"
     r"verification|optimum|warm[-_ ]?starts?|known[-_ ]?(?:best|optimum|optimal|objective)|"
@@ -216,7 +217,13 @@ _TRUNCATED = "\n[TRUNCATED: only a prefix of this file is included]"
 
 def looks_like_answer(text: str) -> bool:
     """Apply the answer filter used for supplemental text and optional raw samples."""
-    return _ANSWER.search(text) is not None
+    return _ANSWER.search(text) is not None or "mipcp_postrun_lessons" in text.lower()
+
+
+def is_lesson(name, text):
+    """Also reject exported lessons renamed as a normal evidence file."""
+    return ("mipcp_postrun_lessons" in text.lower() or
+            "lessons" in re.split(r"[!\\/]", str(name).lower()))
 
 
 def _description(raw):
@@ -251,7 +258,8 @@ def load_evidence(files: list[Path], *, allow_reference_mzn: bool = False) -> di
             continue
         if suffix not in _ALLOWED and not (allow_reference_mzn and suffix == ".mzn"):
             continue
-        if _OUTPUT_NAME.search(path.name) or any(part.lower() in _OUTPUT_DIRS for part in path.parts[:-1]):
+        if any(_OUTPUT_NAME.search(p.name) or any(part.lower() in _OUTPUT_DIRS for part in p.parts[:-1])
+               for p in (path, path.resolve())):
             continue
         budget = min(remaining, _FILE_CHARS)
         if budget <= len(_TRUNCATED):

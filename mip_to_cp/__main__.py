@@ -11,7 +11,7 @@ from itertools import combinations
 from pathlib import Path
 from zipfile import BadZipFile
 
-from llm_client import LLMClient
+from llm_client import LLMClient, api_key_for, is_openai_url
 from .attachments import archive_evidence, extracted_evidence
 from .catalog import catalog_rows, load_evidence, select_rows
 from .experiment import experiment, fresh_directory, save_json
@@ -192,8 +192,11 @@ def execute(args):
     if args.live:
         if not args.llm_model or not args.base_url:
             raise ValueError('--live needs --llm-model and --base-url (or LLM_MODEL and LLM_BASE_URL)')
-        client = LLMClient(args.base_url, os.environ.get('LLM_API_KEY') or os.environ.get('OPENAI_API_KEY'),
-                           args.llm_model, timeout=args.llm_timeout, wire_api=args.wire_api)
+        key = api_key_for(args.base_url)
+        if is_openai_url(args.base_url) and not key:
+            raise ValueError('OpenAI requires an API key. Set OPENAI_API_KEY or enter it in the dashboard.')
+        client = LLMClient(args.base_url, key, args.llm_model, timeout=args.llm_timeout,
+                           wire_api=args.wire_api, json_mode=is_openai_url(args.base_url))
     references = read_references(args.solu) if args.solu else {}
     if args.command == 'run':
         name = instance_name(args.mps)

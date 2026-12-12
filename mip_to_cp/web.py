@@ -15,11 +15,14 @@ import time
 from urllib.parse import parse_qs, unquote, urlsplit
 from zipfile import BadZipFile
 
+from llm_client import api_key_for, is_openai_url
 from .catalog import SUBTIERS, catalog_rows, select_rows
 from .experiment import save_json
 
 
 _ASSETS = Path(__file__).with_name('web_assets')
+_OPENAI = 'https://api.openai.com/v1'
+_DEMO = Path('example/mip_to_cp')
 _CONTENT_TYPES = {'index.html': 'text/html', 'app.js': 'text/javascript', 'style.css': 'text/css'}
 _DEFAULTS = {
     'index': '../data/miplib2017/index/MIPLIB2017_index.csv',
@@ -121,7 +124,17 @@ class Dashboard:
             base = ''
         return {**_DEFAULTS, 'exists': exists, 'tiers': SUBTIERS, 'base_url': base,
                 'llm_model': os.environ.get('LLM_MODEL', ''),
-                'has_api_key': bool(os.environ.get('LLM_API_KEY') or os.environ.get('OPENAI_API_KEY'))}
+                'demo': (self.repository / _DEMO / 'choice.mps').is_file(),
+                'openai': {'base_url': _OPENAI, 'model': 'gpt-5.4-mini', 'wire_api': 'responses',
+                           'has_api_key': bool(api_key_for(_OPENAI))},
+                'has_api_key': bool(base and api_key_for(base))}
+
+    def _demo(self):
+        folder = self.repository / _DEMO
+        if any(not p.is_file() or p.resolve() != p
+               for p in (folder / 'choice.mps', folder / 'problem.txt')):
+            raise ValueError('未找到内置 choice 示例，请检查 example/mip_to_cp 目录')
+        return folder
 
     def _path(self, params, key, *, allow_missing=False):
         raw = _string(params, key, _DEFAULTS[key])
@@ -153,6 +166,15 @@ class Dashboard:
         return index, instances, files
 
     def catalog(self, params):
+        if params.get('scope') == 'demo':
+            folder = self._demo()
+            return {'tiers': SUBTIERS, 'rows': [{
+                'instance': 'choice', 'available': True, 'binaries': 3, 'integers': 0,
+                'continuous': 0, 'constraints': 1, 'tier': 'demo', 'subtier': '示例',
+                'subtier_reason': '仓库自带的功能测试，不计入 MIPLIB',
+                'has_description': True, 'source_location': 'example/mip_to_cp/problem.txt',
+                'description': (folder / 'problem.txt').read_text(encoding='utf-8').strip(),
+            }]}
         index, instances, files = self._source(params, listing=True)
         rows = catalog_rows(index, params.get('scope', 'benchmark'))
         for row in rows:
@@ -175,10 +197,17 @@ class Dashboard:
         names = params.get('names')
         if not isinstance(names, list) or not names or any(not isinstance(n, str) for n in names):
             raise ValueError('请至少选择一个有效算例')
-        index, instances, files = self._source(params)
         scope = _string(params, 'scope', 'benchmark')
-        rows = select_rows(index, scope, names=names)
-        names = [r['instance'] for r in rows]
+        demo = scope == 'demo'
+        if demo:
+            if names != ['choice']:
+                raise ValueError('内置示例仅支持 choice')
+            folder = self._demo()
+            files = {'choice': [folder / 'choice.mps']}
+        else:
+            index, instances, files = self._source(params)
+            rows = select_rows(index, scope, names=names)
+            names = [r['instance'] for r in rows]
         for name in names:
             if name.startswith('-'):
                 raise ValueError('算例名称不能以连字符开头')
@@ -189,7 +218,13 @@ class Dashboard:
             replay = self._run_path(params.get('replay_from'))
             if not replay.is_dir():
                 raise ValueError('未找到上次的运行目录')
-        if replay and (replay / 'report.json').is_file():
+        if demo:
+            args = ['run', str(_DEMO / 'choice.mps')]
+            if mode == 'live':
+                args.extend(['--evidence', str(_DEMO / 'problem.txt')])
+            if replay and not (replay / 'report.json').is_file():
+                raise ValueError('请选择 choice 单例记录进行复测')
+        elif replay and (replay / 'report.json').is_file():
             if names != [_json(replay / 'report.json').get('instance')]:
                 raise ValueError('单例复测须选择原运行使用的算例')
             args = ['run', str(files[names[0]][0]), '--index', str(index)]
@@ -203,7 +238,7 @@ class Dashboard:
         if replay:
             args.extend(['--replay-from', str(replay)])
         args.extend(['--output', str(output)])
-        for key in ('models', 'solu'):
+        for key in (() if demo else ('models', 'solu')):
             if key == 'models' and mode != 'live':
                 continue
             if not params.get(key, (self.repository / _DEFAULTS[key]).exists()):
@@ -274,9 +309,13 @@ class Dashboard:
             if not model or wire not in ('chat', 'responses'):
                 raise ValueError('请填写模型名称并选择有效的接口格式')
             key = _string(params, 'api_key')
-            if not key and base == defaults['base_url']:
-                key = os.environ.get('LLM_API_KEY') or os.environ.get('OPENAI_API_KEY', '')
-            env.update(LLM_API_KEY=key, LLM_BASE_URL=base, LLM_MODEL=model)
+            official = is_openai_url(base)
+            if not key and (official or base == defaults['base_url']):
+                key = api_key_for(base)
+            if official and not key:
+                raise ValueError('请填写 OpenAI API Key，或在启动前设置 OPENAI_API_KEY')
+            env['OPENAI_API_KEY' if official else 'LLM_API_KEY'] = key
+            env.update(LLM_BASE_URL=base, LLM_MODEL=model)
         return env
 
     def start(self, params):
@@ -297,7 +336,8 @@ class Dashboard:
                 (self.metadata / f'{run_id}.json').unlink(missing_ok=True)
                 raise
             self.job = process, state
-            self.watcher = threading.Thread(target=self._watch, args=(process, state, env.get('LLM_API_KEY')),
+            secret = env.get('LLM_API_KEY') or env.get('OPENAI_API_KEY')
+            self.watcher = threading.Thread(target=self._watch, args=(process, state, secret),
                                             daemon=True)
             self.watcher.start()
         return {'id': run_id}
@@ -388,6 +428,25 @@ class Dashboard:
             raise ValueError('禁止从外部链接读取实验结果')
         return _json(directory / 'report.json')
 
+    def lessons(self):
+        """Read completed cards only on an explicit request from the review tab."""
+        cards = []
+        for pattern in ('*/lessons/lessons.json', '*/*/lessons/lessons.json'):
+            for file in self.runs.glob(pattern):
+                try:
+                    relative = file.relative_to(self.runs)
+                    if relative.parts[0].startswith('.') or file.resolve() != file:
+                        continue
+                    card = _json(file)
+                    if card.get('artifact_type') != 'mipcp_postrun_lessons':
+                        continue
+                    cards.append({'run_id': relative.parts[0], 'path': relative.as_posix(),
+                                  'created': file.stat().st_mtime, 'card': card})
+                except (OSError, ValueError, RuntimeError):
+                    continue
+        return {'artifact_type': 'mipcp_postrun_lessons',
+                'items': sorted(cards, key=lambda item: item['created'], reverse=True)}
+
 
 class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -429,6 +488,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, app.catalog(params))
         elif path == '/api/runs':
             return self._send(200, app.history())
+        elif path == '/api/lessons':
+            return self._send(200, app.lessons())
         elif len(parts) == 4 and parts[1:3] == ['api', 'runs']:
             return self._send(200, app.detail(parts[3]))
         elif len(parts) == 6 and parts[1:3] == ['api', 'runs'] and parts[4] == 'cases':

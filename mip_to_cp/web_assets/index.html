@@ -14,6 +14,7 @@
     <nav>
       <button id="newTab" class="on"><span data-icon="grid"></span>新建实验</button>
       <button id="historyTab"><span data-icon="history"></span>实验记录</button>
+      <button id="lessonsTab"><span data-icon="book"></span>经验库</button>
     </nav>
     <button class="local" id="status"><span class="dot"></span><span id="service">本地服务</span></button>
   </div>
@@ -28,7 +29,7 @@
       <section class="card cases">
         <div class="row apart">
           <h2>选择算例 <small id="count"></small></h2>
-          <div class="switch" id="scope"><button data-value="benchmark" class="on">Benchmark</button><button data-value="collection">Collection</button></div>
+          <div class="switch" id="scope"><button data-value="benchmark" class="on">Benchmark</button><button data-value="collection">Collection</button><button data-value="demo" id="demo" hidden>内置示例</button></div>
         </div>
         <div class="tools">
           <label class="finder"><span data-icon="search"></span><input id="search" type="search" placeholder="搜索算例名称或描述" aria-label="搜索算例"></label>
@@ -46,6 +47,12 @@
         <div class="row apart pages">
           <button class="link" id="clearSelection">清空选择</button>
           <div class="row"><button id="prev" class="icon" aria-label="上一页"><span data-icon="left"></span></button><span id="pageNumber"></span><button id="next" class="icon" aria-label="下一页"><span data-icon="right"></span></button></div>
+        </div>
+        <div class="demo-help" id="demoHelp" hidden>
+          <h3>先用三选一问题检查流程</h3>
+          <p>选择一位承包商，按最低成本完成排班。示例与 MIPLIB 分开运行。</p>
+          <p>先选「仅基线」测试本机求解，再选「LLM 重构」测试模型服务。预期最优目标值为 5/2，原解回验通过。</p>
+          <button id="demoDefaults" class="link">勾选示例并设置 30 秒、1 线程、枚举上限 8</button>
         </div>
       </section>
       <form id="settings" class="card">
@@ -71,9 +78,11 @@
         </div>
         <details id="connection">
           <summary><span data-icon="plug"></span>模型连接<span id="connectionState" class="muted"></span></summary>
+          <button type="button" id="openai" class="link">使用 OpenAI 原生 API</button>
+          <p id="externalNotice" hidden>启动重构后，所选算例的建模资料将发送至 OpenAI，按 API 用量计费。请只使用允许外发的数据。</p>
           <label>接口地址<input id="baseUrl" type="url" placeholder="http://localhost:8000/v1" autocomplete="off"></label>
           <label>模型名称<input id="model" placeholder="填写服务端的模型名"></label>
-          <label>API Key（可选）<input id="key" type="password" autocomplete="off" placeholder="仅用于本次请求"></label>
+          <label><span id="keyLabel">API Key（可选）</span><input id="key" type="password" autocomplete="off" placeholder="仅用于本次实验"></label>
           <label>接口格式<select id="wire"><option value="chat">Chat Completions</option><option value="responses">Responses</option></select></label>
         </details>
         <details id="advanced">
@@ -103,6 +112,20 @@
   <section id="historyPane" hidden>
     <div class="title"><h1>实验记录</h1><button id="refresh" class="outlined"><span data-icon="refresh"></span>刷新</button></div>
     <div class="history"><aside class="card" id="runList"></aside><section class="card" id="report"></section></div>
+  </section>
+  <section id="lessonsPane" hidden>
+    <div class="title">
+      <div><h1>经验库</h1><p>仅供实验后复核。归档内容不会发送给模型，也不会更新提示词。</p></div>
+      <button class="outlined" id="exportLessons">导出 JSON</button>
+    </div>
+    <div class="card">
+      <div class="row apart">
+        <label class="finder"><span data-icon="search"></span><input id="findLesson" type="search" placeholder="搜索算例、改写理由或失败原因" aria-label="搜索经验"></label>
+        <select id="topic" aria-label="按经验主题筛选"></select>
+      </div>
+      <p id="lessonCount"></p>
+      <div class="block" id="lessonList"></div>
+    </div>
   </section>
 </main>
 <dialog id="paths"><form id="pathForm">

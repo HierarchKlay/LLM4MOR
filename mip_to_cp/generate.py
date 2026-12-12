@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Callable
 
 from llm_client import LLMClient
-from .catalog import looks_like_answer
+from .catalog import is_lesson, looks_like_answer
 from .lookup import normalize_query, query_page
 
 
@@ -198,6 +198,7 @@ def matrix_evidence(source: Path, linear: Path, mode: str) -> dict[str, str]:
 
 
 def _evidence_preview(evidence):
+    evidence = {name: content for name, content in evidence.items() if not is_lesson(name, content)}
     # Redistribute unused space from short descriptions to longer source files.
     # Reserve slots for explicitly requested raw matrix samples even in a large archive.
     matrix_names = {"original.mps", "B-linear/model.fzn"}
