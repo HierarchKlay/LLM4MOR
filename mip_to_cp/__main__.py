@@ -13,7 +13,7 @@ from zipfile import BadZipFile
 
 from llm_client import LLMClient, api_key_for, is_openai_url
 from .attachments import archive_evidence, extracted_evidence
-from .catalog import catalog_rows, load_evidence, select_rows
+from .catalog import TOY_INDEX, catalog_rows, load_evidence, select_rows
 from .experiment import experiment, fresh_directory, save_json
 from .performance import summarize_performance, summarize_primary
 from .reference import read_references
@@ -64,8 +64,8 @@ def interface():
                          help='optionally supplement live structured context with bounded excerpts')
         sub.add_argument('--no-native', action='store_true', help='omit the original HiGHS baseline')
         group = sub.add_mutually_exclusive_group()
-        if sub is run:
-            group.add_argument('--candidate', type=Path, help='supplied JSON {kind, justification, model}')
+        group.add_argument('--candidate', type=Path,
+                           help='one fixed JSON {kind, justification, model} for all selected instances')
         group.add_argument('--replay-from', type=Path, metavar='RUN_DIR',
                            help='reuse the frozen candidate from a prior run (batch: previous batch root)')
         group.add_argument('--live', action='store_true', help='request group C from the configured LLM')
@@ -186,7 +186,7 @@ def execute(args):
     args.checkpoints = sorted(set([*checkpoints, args.seconds]))
     if args.replay_from and not args.replay_from.is_dir():
         raise ValueError('--replay-from needs an existing run or batch directory')
-    if args.skip_linear and (args.no_native or not (args.live or args.replay_from or getattr(args, 'candidate', None))):
+    if args.skip_linear and (args.no_native or not (args.live or args.replay_from or args.candidate)):
         raise ValueError('--skip-linear requires group A and a live, replayed or supplied group C')
     if args.matrix_context != 'summary' and not args.live:
         raise ValueError('--matrix-context requires --live')
@@ -228,7 +228,6 @@ def execute(args):
             print(report['diagnostic'], file=sys.stderr)
         return int(report['status'] in ('ERROR', 'VALIDATION_FAILED', 'PARTIAL'))
 
-    args.candidate = None
     if not args.instances.is_dir():
         raise ValueError(f'MPS directory does not exist: {args.instances}')
     paths = {}
@@ -240,6 +239,8 @@ def execute(args):
                 if name in paths:
                     raise ValueError(f'Multiple MPS files for {name}; select a single instance tree')
                 paths[name] = path
+    # The toy index is read in full, but never label synthetic results as MIPLIB.
+    scope = 'toy' if args.index.resolve() == Path(__file__).resolve().parents[1] / TOY_INDEX else args.scope
     fresh_directory(args.output)
     results = []
     for row in rows:
@@ -262,7 +263,7 @@ def execute(args):
         except (ValueError, OSError, BadZipFile) as exc:
             record.update(status='ERROR', diagnostic=str(exc))
         results.append(record)
-        write_batch(args.output, results, args.scope, args.checkpoints)
+        write_batch(args.output, results, scope, args.checkpoints)
         print(f"{name}: {record['status']}", flush=True)
     return int(any(r['status'] in ('ERROR', 'VALIDATION_FAILED', 'PARTIAL', 'MISSING_INPUT') for r in results))
 

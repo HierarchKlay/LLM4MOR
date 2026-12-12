@@ -208,6 +208,7 @@ progress {width:100%;accent-color:var(--teal);height:9px;display:block;margin:16
   #catalog td,#catalog th {padding-inline:5px}
   #report>div:first-child {align-items:flex-start}
 }
+#scope {flex-wrap:wrap}
 #scope button {padding-inline:10px}
 .cases>.row:first-child {flex-wrap:wrap}
 .demo-help,.trial {border-radius:10px;background:var(--soft);padding:18px;margin-block:20px;font-size:13px}

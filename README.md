@@ -11,7 +11,7 @@ The primary comparison in this fork is **A vs C**. How often can an LLM reformul
 
 Run `python3 -m mip_to_cp web` (or `mipcp web` with the offline launcher) and open [the local dashboard](http://127.0.0.1:8765/). Select instances by name or evidence tier, configure runs and inspect results. The CLI also supports frozen-candidate replay with different seeds and search settings. [实验流程与操作指南](docs/mip-to-cp.md) · [MIP → CP 建模研究依据](docs/mip-to-cp-research.md)
 
-On macOS, run `bash scripts/mac.sh` from the extracted project. The built-in `choice` demo works without MIPLIB. The dashboard includes an OpenAI Responses preset and a searchable **经验库** for post-run review. The experiment never retrieves these notes when generating or repairing a model. [MacBook 试跑指南](docs/mac-setup.md) · [经验归档与实验隔离](docs/mip-to-cp.md#lessons)
+On macOS, clone the `feat/mip-to-cp-minizinc` branch and run `bash scripts/mac.sh` from the repository. Use `bash scripts/mac.sh demo` to also run a 12-case synthetic batch with a fixed CP model before opening the dashboard. Both startup modes work without MIPLIB or an API key. The dashboard includes an OpenAI Responses preset and a searchable **经验库** for post-run review. The experiment never retrieves these notes when generating or repairing a model. [MacBook 试跑指南](docs/mac-setup.md) · [经验归档与实验隔离](docs/mip-to-cp.md#lessons)
 
 Open **性能分析** in a batch report to compare shifted geometric means and Dolan–Moré performance profiles. **求解器统计** in an individual case shows the underlying HiGHS and CP-SAT counters. [统计口径与导出](docs/benchmark-analysis.md) · [模拟数据预览](docs/images/performance-analysis.png)
 

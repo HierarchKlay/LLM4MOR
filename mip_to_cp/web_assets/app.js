@@ -86,7 +86,7 @@ function showRows() {
   const current = rows.slice(state.page*pageSize, (state.page+1)*pageSize);
   const enabled = current.filter(selectable);
   const selected = enabled.filter(row => state.selected.has(row.instance));
-  $('count').textContent = `${state.rows.length} 个纯整数实例`;
+  $('count').textContent = `${state.rows.length} 个${state.scope==='toy'?'合成算例':'纯整数实例'}`;
   $('matches').textContent = `匹配 ${rows.length} 个 · 可选 ${rows.filter(selectable).length} 个`;
   $('catalogBody').innerHTML = current.map(row => {
     const chosen = state.selected.has(row.instance);
@@ -236,7 +236,7 @@ $('pathForm').onsubmit = event => {
   event.preventDefault();
   for (const key of paths) state.paths[key] = $(key).value.trim();
   $('paths').close();
-  if (state.scope==='demo') {
+  if (state.scope==='demo' || state.scope==='toy') {
     state.scope='benchmark';
     switchControl('scope', state.scope);
   }
@@ -672,6 +672,7 @@ function drawReport(job) {
     <div class="row">${running?'<button id="stop" class="outlined danger">停止实验</button>':''}
       ${report?'<button class="outlined" id="download">导出 JSON</button>':''}
       ${!running && repeat?'<button class="primary" id="repeat">复用模型</button>':''}</div></div>
+    ${report?.scope==='toy'?'<p>合成算例仅用于功能测试。'+(rows.every(r=>r.candidate_source==='supplied_candidate')?'本次 C 组使用固定模型，未调用 GPT。':'')+'</p>':''}
     ${running && job.log ? `<p>${escapeHTML(job.log.trim().split('\n').at(-1))}</p>` : ''}
     ${running?`<progress value="${job.completed}" max="${job.total}"></progress>`:''}
     ${job.log?`<details id="jobLog" class="block" ${expanded||(!report?.cases && job.status==='failed')?'open':''}><summary>运行日志</summary><pre>${escapeHTML(job.log)}</pre></details>`:''}
@@ -696,8 +697,9 @@ function drawReport(job) {
     showNew();
     const names = rows.filter(canReplay).map(row=>row.instance);
     const demo = state.config.demo && names.length===1 && names[0]==='choice';
-    if (demo || names.some(name=>!state.rows.some(row=>row.instance===name))) {
-      state.scope=demo?'demo':'collection';
+    const toy = state.config.toy && report.scope==='toy';
+    if (demo || toy || state.scope==='toy' || names.some(name=>!state.rows.some(row=>row.instance===name))) {
+      state.scope=demo?'demo':toy?'toy':'collection';
       switchControl('scope',state.scope);
       await loadCatalog();
     }
@@ -873,8 +875,9 @@ async function init() {
   $('satOption').disabled=!config.native_sat;
   state.tiers=config.tiers;
   $('demo').hidden=!config.demo;
+  $('toy').hidden=!config.toy;
   if (config.demo && (!config.exists.index || !config.exists.instances)) {
-    state.scope='demo';
+    state.scope=config.toy?'toy':'demo';
     switchControl('scope',state.scope);
   }
   for (const k of paths) {

@@ -2,6 +2,7 @@ import csv
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import threading
@@ -50,6 +51,30 @@ class DashboardTests(unittest.TestCase):
             self.app.detail('../outside')
         with self.assertRaises(ValueError):
             self.app.start(dict(mode='baseline', names=['missing']))
+
+    def test_optional_toy_catalog_is_separate_from_miplib(self):
+        folder = Path('example/mip_to_cp/toy')
+        shutil.copytree(Path(__file__).resolve().parents[1] / folder, self.repo / folder)
+        self.assertFalse(self.app.config()['toy'])
+        demo = self.app.runs / 'Mac-demo-12'
+        demo.mkdir()
+        (demo / 'batch.json').write_text('{}')
+        self.assertTrue(self.app.config()['toy'])
+        params = dict(scope='toy', index='missing.csv', instances='missing',
+                      models='missing.zip', solu='missing.solu')
+        rows = self.app.catalog(params)['rows']
+        self.assertEqual([r['instance'] for r in rows], [f'toy-{i:02d}' for i in range(1, 13)])
+        self.assertTrue(all(r['available'] and not r['benchmark'] for r in rows))
+        self.assertEqual({r['subtier'] for r in rows}, {'P3b', 'P3c', 'P4'})
+        self.assertEqual([r['instance'] for r in self.app.catalog({})['rows']], ['choice', 'missing'])
+        params.update(mode='live', names=['toy-09', 'toy-01'], llm_model='stub',
+                      base_url='http://localhost:8000/v1')
+        cmd, _, count = self.app._command(params, self.app.runs / 'new')
+        args = interface().parse_args(cmd[cmd.index('mip_to_cp') + 1:])
+        self.assertEqual((count, args.names), (2, params['names']))
+        self.assertEqual(args.index, self.repo / folder / 'index.csv')
+        self.assertEqual(args.instances, self.repo / folder)
+        self.assertFalse(args.models_zip or args.models_dir or args.solu)
 
     def test_compact_batch_keeps_outcomes_and_full_export_separate(self):
         root = self.app.runs / 'many'

@@ -19,7 +19,7 @@ from zipfile import BadZipFile
 
 from llm_client import api_key_for, is_openai_url
 from .benchmark import PAIRS, compare_batch, select_cases
-from .catalog import SUBTIERS, catalog_rows, select_rows
+from .catalog import SUBTIERS, TOY_INDEX, catalog_rows, select_rows
 from .experiment import save_json
 from .solver_stats import solver_stats
 from .trace import read_trace
@@ -170,6 +170,8 @@ class Dashboard:
                 'native_sat': find_spec('ortools') is not None,
                 'llm_model': os.environ.get('LLM_MODEL', ''),
                 'demo': (self.repository / _DEMO / 'choice.mps').is_file(),
+                'toy': (self.repository / TOY_INDEX).is_file() and
+                       (self.runs / 'Mac-demo-12/batch.json').is_file(),
                 'openai': {'base_url': _OPENAI, 'model': 'gpt-5.4-mini', 'wire_api': 'responses',
                            'has_api_key': bool(api_key_for(_OPENAI))},
                 'has_api_key': bool(base and api_key_for(base))}
@@ -193,12 +195,17 @@ class Dashboard:
         return path
 
     def _source(self, params, *, listing=False):
+        scope = _string(params, 'scope', 'benchmark')
+        if scope == 'toy':
+            # Ignore any MIPLIB paths in the dashboard's data settings.
+            params = {'index': str(TOY_INDEX), 'instances': str(TOY_INDEX.parent)}
+            scope = 'collection'
         index = self._path(params, 'index')
         if not (index.is_file() and index.suffix.lower() in ('.csv', '.zip')):
             raise ValueError('请选择 CSV 或 ZIP 格式的 MIPLIB 索引')
         instances = self._path(params, 'instances', allow_missing=listing)
         if listing and not instances.exists():
-            return index, instances, {}
+            return index, instances, {}, scope
         if not instances.is_dir():
             raise ValueError('请选择包含 MPS 的算例目录')
         files = {}
@@ -208,7 +215,7 @@ class Dashboard:
                     raise ValueError('MPS 文件路径超出工作目录')
                 name = file.name[:-7] if file.name.lower().endswith('.gz') else file.name[:-4]
                 files.setdefault(name, []).append(file)
-        return index, instances, files
+        return index, instances, files, scope
 
     def catalog(self, params):
         if params.get('scope') == 'demo':
@@ -220,8 +227,8 @@ class Dashboard:
                 'has_description': True, 'source_location': 'example/mip_to_cp/problem.txt',
                 'description': (folder / 'problem.txt').read_text(encoding='utf-8').strip(),
             }]}
-        index, instances, files = self._source(params, listing=True)
-        rows = catalog_rows(index, params.get('scope', 'benchmark'))
+        index, instances, files, scope = self._source(params, listing=True)
+        rows = catalog_rows(index, scope)
         for row in rows:
             row['available'] = len(files.get(row['instance'], ())) == 1
         response = {'rows': rows, 'tiers': SUBTIERS}
@@ -250,7 +257,7 @@ class Dashboard:
             folder = self._demo()
             files = {'choice': [folder / 'choice.mps']}
         else:
-            index, instances, files = self._source(params)
+            index, instances, files, scope = self._source(params)
             rows = select_rows(index, scope, names=names)
             names = [r['instance'] for r in rows]
         for name in names:
@@ -283,7 +290,7 @@ class Dashboard:
         if replay:
             args.extend(['--replay-from', str(replay)])
         args.extend(['--output', str(output)])
-        for key in (() if demo else ('models', 'solu')):
+        for key in (() if demo or params.get('scope') == 'toy' else ('models', 'solu')):
             if key == 'models' and mode != 'live':
                 continue
             if not params.get(key, (self.repository / _DEFAULTS[key]).exists()):

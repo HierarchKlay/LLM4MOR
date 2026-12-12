@@ -2,25 +2,37 @@
 
 在个人 Mac 上先验证网页、求解、解映射和 API 通路。内置的 `choice` 只有三个二元变量，最优目标值为 `2.5`。网页悬停可见原分数 `5/2`，终端和报告仍保留分数。正式性能结果请在同一台 Ubuntu 测试机上重新测量。
 
-## 1. 下载和启动
+## 1. 首次克隆和启动
 
-[下载当前分支 ZIP](https://github.com/HierarchKlay/LLM4MOR/archive/refs/heads/feat/mip-to-cp-minizinc.zip)，在「下载」文件夹解压。已安装 Homebrew，或已手动安装 Python 和 MiniZincIDE 时，打开终端执行以下命令。
+Mac 上有 Git，且已安装 Homebrew 或已有 Python 和 MiniZincIDE 时，在终端运行以下命令。已有旧版 ZIP 的用户可以原样保留旧文件夹。新仓库和旧实验记录相互独立。
 
 ```bash
-cd ~/Downloads/LLM4MOR-feat-mip-to-cp-minizinc
+mkdir -p ~/Work
+cd ~/Work
+git clone -b feat/mip-to-cp-minizinc https://github.com/HierarchKlay/LLM4MOR.git
+cd LLM4MOR
+bash scripts/mac.sh demo
+```
+
+保持终端运行，打开 [http://127.0.0.1:8765/](http://127.0.0.1:8765/)，进入「实验记录 → Mac-demo-12 → 性能分析」。按 `Ctrl+C` 关闭服务。
+
+**只想启动网页**可以直接用 `bash scripts/mac.sh`。以后在这个仓库里更新并启动即可，代码没有更新时也可以跳过 `git pull`。
+
+```bash
+cd ~/Work/LLM4MOR
+git pull --ff-only
 bash scripts/mac.sh
 ```
 
-如果文件夹在其他位置，先在终端输入 `cd` 和一个空格，把解压后的文件夹拖进终端，回车后执行第二行。
-
-脚本在 Mac 上进行以下操作。
+### 脚本会做什么
 
 1. 优先复用已安装的 MiniZincIDE 和 Python。缺少程序时，若有 Homebrew，会安装缺少的 `minizincide` 或 `python@3.14`。首次安装需要网络。
 2. 在项目内建立独立的 `.venv-mac`，用 pip 安装 `highspy==1.16.1` 和 NumPy 的二进制包。默认入口无需修改系统 Python、下载 Ubuntu 依赖包或另外安装 Python 版 OR-Tools。
 3. 运行 `choice` 的 A/B/C 自检。A 用 HiGHS，B 和 C 用 MiniZinc 调用 CP-SAT。此处 C 使用随仓库提供的固定模型，并执行小域枚举审计。**自检不调用 GPT，无需密钥、MIPLIB 索引和算例包。**
-4. A、B、C 均返回 `OPTIMAL 5/2 PASS` 并通过审计后启动网页。自检放在临时目录，不计入网页实验记录。
+4. A、B、C 均返回 `OPTIMAL 5/2 PASS` 并通过审计后，普通启动会直接开启网页。自检放在临时目录，不计入网页实验记录。
+5. 加 `demo` 时，网页启动前会用仓库的 `example/mip_to_cp/toy` 运行 12 个合成的三选一问题。每组限时 30 秒、1 线程，C 共用 `feasible_set.json` 固定模型，逐例回验和枚举。整个过程无需 API 密钥。已有 `runs/Mac-demo-12` 时会保留记录并跳过重复试跑。
 
-保持终端运行，浏览器打开 [http://127.0.0.1:8765/](http://127.0.0.1:8765/)。按 `Ctrl+C` 关闭服务。在仓库中再次执行 `bash scripts/mac.sh` 即可重新启动。
+「试跑集」与正式 MIPLIB 数据路径独立。可以在「新建实验」中按优先级筛选或勾选部分合成算例。想复测固定 C，打开上述记录点「复用模型」。想测大模型，先按第 3 节配置接口，再选 1 例测试。**合成算例只验证流程，不用于评价 LLM 的改写能力或求解性能。**
 
 ### 可选的 OR-Tools 原生 MPS 导入测试
 
@@ -40,7 +52,7 @@ bash scripts/mac.sh native
 
 - 在 [Python macOS 下载页](https://www.python.org/downloads/macos/) 安装标准 CPython 3.14 的 universal2 包。按 [Python 安装说明](https://docs.python.org/3/using/mac.html)，打开「应用程序 → Python 3.14」，双击 `Install Certificates.command`，完成后重新打开终端。脚本也能复用已有 CPython 3.10 至 3.15。
 - 在 [MiniZinc 下载页](https://www.minizinc.org/downloads/) 下载对应架构的 Mac **完整安装包**，把 `MiniZincIDE.app` 拖入「应用程序」。手动安装时也可以放在 `~/Applications`。官方完整版包含 OR-Tools CP-SAT。建议采用与 Ubuntu 离线包一致的 MiniZinc 2.11.0。
-- 回到第 1 节执行两行命令。脚本会自动查找应用中的命令行程序。
+- 回到第 1 节执行启动命令。脚本会自动查找应用中的命令行程序。
 
 可核对 [Homebrew MiniZincIDE](https://formulae.brew.sh/cask/minizincide)、[Homebrew Python 3.14](https://formulae.brew.sh/formula/python@3.14) 和 [HiGHS 的 macOS 二进制包](https://pypi.org/project/highspy/1.16.1/#files)。若当前 macOS 或 Intel 机型缺少 Homebrew 预编译包，优先使用上面的手动安装方式。
 
@@ -59,7 +71,7 @@ bash scripts/mac.sh native
 
 ## 4. 再试公开算例
 
-需要真实算例时，把仓库放在 `~/Work/LLM4MOR-feat-mip-to-cp-minizinc`，将索引、MPS 和建模附件分别放到 `~/Work/data/miplib2017/` 下的 `index`、`instances` 和 `models`。也可在网页「数据路径」中指定同一工作目录下的其他位置。建议先单测 `academictimetablesmall`，再按[实验手册](mip-to-cp.md)扩大范围。
+按第 1 节克隆到 `~/Work/LLM4MOR` 后，将索引、MPS 和建模附件分别放到 `~/Work/data/miplib2017/` 下的 `index`、`instances` 和 `models`。也可在网页「数据路径」中指定同一工作目录下的其他位置。建议先单测 `academictimetablesmall`，再按[实验手册](mip-to-cp.md)扩大范围。
 
 批量实验先看 A/C 汇总，按结果筛选和排序，再点击算例名看详情。每页显示 10 例，辅助 B 和分时信息默认收起。
 

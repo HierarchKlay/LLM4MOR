@@ -7,6 +7,7 @@ from io import TextIOWrapper
 from pathlib import Path
 from zipfile import ZipFile
 
+TOY_INDEX = Path("example/mip_to_cp/toy/index.csv")
 _INDEX_NAMES = ("MIPLIB2017_index.csv", "MIPLIB2017_coverage.csv")
 _COUNTS = {"binaries": "二元变量数", "integers": "一般整数变量数",
            "continuous": "连续变量数", "constraints": "约束数"}

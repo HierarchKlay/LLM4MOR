@@ -38,6 +38,26 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(grouped['optimality_only']['validation_failed'], 1)
 
     @unittest.skipUnless(MINIZINC, 'Set MIPCP_MINIZINC to a MiniZinc installation with OR-Tools CP-SAT')
+    def test_toy_batch_uses_one_fixed_model_and_no_llm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'batch'
+            toy = EXAMPLE / 'toy'
+            args = interface().parse_args([
+                'batch', str(toy / 'index.csv'), str(toy), '--scope', 'collection',
+                '--names', 'toy-01', 'toy-12', '--candidate', str(EXAMPLE / 'feasible_set.json'),
+                '--audit-limit', '8', '--no-native', '--minizinc', MINIZINC, '--output', str(out)])
+            self.assertEqual(execute(args), 0)
+            batch = json.loads((out / 'batch.json').read_text())
+            self.assertEqual(batch['scope'], 'toy')
+            self.assertEqual(batch['outcomes'], {'COMPLETED': 2})
+            for row in batch['cases']:
+                self.assertEqual(row['candidate_source'], 'supplied_candidate')
+                self.assertEqual(row['C']['verification'], 'PASS')
+                self.assertEqual(row['C']['original_objective'], row['B']['original_objective'])
+                report = json.loads((out / row['instance'] / 'report.json').read_text())
+                self.assertEqual(report['groups']['C']['audit']['status'], 'PASS')
+
+    @unittest.skipUnless(MINIZINC, 'Set MIPCP_MINIZINC to a MiniZinc installation with OR-Tools CP-SAT')
     def test_live_http_query_repair_verification_and_withholding(self):
         good = (EXAMPLE / 'optimality_only.json').read_text()
         bad = json.loads(good)
