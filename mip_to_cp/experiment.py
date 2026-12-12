@@ -48,10 +48,10 @@ def verify_run(run, model, source, directory, checker, native=False):
     try:
         if native:
             if set(values) != set(model.names):
-                raise ValueError('HiGHS column names disagree with the original MPS')
+                raise ValueError('Solver column names disagree with the original MPS')
             vector = [round(values[key]) for key in model.names]
             if any(abs(values[key] - val) > 1e-5 for key, val in zip(model.names, vector)):
-                raise ValueError('Nonintegral HiGHS incumbent')
+                raise ValueError('Nonintegral solver incumbent')
         else:
             vector = values
         objective = model.verify(vector)
@@ -158,10 +158,12 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
     def stage(message):
         print(f"{report['instance']} · {message}", flush=True)
 
-    stage('读取与转换 MPS')
+    direct = options.linear_backend == 'ortools'
+    prepare_cp = not direct or bool(client is not None or options.candidate or replay_dir is not None)
+    stage('读取与转换 MPS' if prepare_cp else '读取原始 MPS 以备回验')
     read_start = time.monotonic()
     try:
-        model = read_mps(source)
+        model = read_mps(source, prepare_minizinc=prepare_cp)
     except UnsupportedModel as exc:
         report['diagnostic'] = str(exc)
         return finish('UNSUPPORTED')
@@ -170,11 +172,13 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
     parameters = dict(minizinc=options.minizinc, solver='cp-sat', seconds=options.seconds, workers=options.workers,
                       seed=options.seed, cp_search=options.cp_search)
     linear = output / 'B-linear'
-    begin = time.monotonic()
-    model.write_linear(linear)
-    report['translation_seconds'] = round(time.monotonic() - begin, 6)
-    report['dzn_sha256'] = file_hash(linear / 'instance.dzn')
-    baseline_model_hash = file_hash(linear / 'model.mzn')
+    report['translation_seconds'] = 0.0
+    if prepare_cp:
+        begin = time.monotonic()
+        model.write_linear(linear)
+        report['translation_seconds'] = round(time.monotonic() - begin, 6)
+        report['dzn_sha256'] = file_hash(linear / 'instance.dzn')
+        baseline_model_hash = file_hash(linear / 'model.mzn')
     frozen = None
     if replay_dir is not None:
         try:
@@ -194,12 +198,26 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
         groups['A'] = run
 
     if not options.skip_linear:
-        stage('B · 线性 CP 求解')
-        baseline = solve(linear, **parameters)
-        baseline['model_sha256'] = baseline_model_hash
-        if (linear / 'model.fzn').is_file():
-            baseline['fzn_sha256'] = file_hash(linear / 'model.fzn')
-        verify_run(baseline, model, source, linear, options.checker)
+        if direct:
+            from .native_sat import solve_native_sat
+            stage('B · OR-Tools 直接导入 MPS 并求解')
+            target = output / 'B-native'
+            target.mkdir()
+            baseline = solve_native_sat(source, target, seconds=options.seconds,
+                                        workers=options.workers, seed=options.seed)
+            baseline['numeric_mode'] = 'ortools_mip_scaling'
+            if (baseline.get('model_sense') not in (None, model.sense) or
+                    baseline.get('model_columns') not in (None, len(model.names))):
+                baseline.update(status='ERROR', diagnostic='OR-Tools imported a different objective sense '
+                                'or column count from the original MPS', values=None)
+            verify_run(baseline, model, source, target, options.checker, native=True)
+        else:
+            stage('B · 线性 CP 求解')
+            baseline = solve(linear, **parameters)
+            baseline['model_sha256'] = baseline_model_hash
+            if (linear / 'model.fzn').is_file():
+                baseline['fzn_sha256'] = file_hash(linear / 'model.fzn')
+            verify_run(baseline, model, source, linear, options.checker)
         disagreement = compare(baseline, groups, model.sense)
         if disagreement:
             baseline['contradiction'] = disagreement
@@ -258,7 +276,9 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
                 if run.get('values') is not None:
                     stage(f'C · 第 {number} 轮回验原始 MIP')
                 verify_run(run, model, source, trial, options.checker)
-                conflict = compare(run, groups, model.sense)
+                # Never let a bound from a numerically scaled diagnostic model direct a C repair.
+                checks = {k: g for k, g in groups.items() if k != 'B' or not direct}
+                conflict = compare(run, checks, model.sense)
                 if conflict:
                     run['contradiction'] = conflict
                 if options.audit_limit and run['status'] != 'ERROR' and not conflict and run['verification'] != 'FAIL':
@@ -308,7 +328,8 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
         for run in groups.values():
             run['reference_comparison'] = compare_reference(run, reference, model.sense)
     for key, run in groups.items():
-        annotate_performance(run, objective_scale=1 if key == 'A' else model.objective_scale,
+        in_original_units = key == 'A' or (key == 'B' and direct)
+        annotate_performance(run, objective_scale=1 if in_original_units else model.objective_scale,
                              limit_seconds=options.seconds, checkpoints=options.checkpoints, sense=model.sense)
     report['primary_comparison'] = primary_comparison(report)
     for run in groups.values():

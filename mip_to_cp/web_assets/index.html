@@ -5,7 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LLM4MOR · MIP → CP 实验台</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/trace.css">
   <script src="/app.js" defer></script>
+  <script src="/trace.js" defer></script>
 </head>
 <body>
 <header>
@@ -51,7 +53,7 @@
         <div class="demo-help" id="demoHelp" hidden>
           <h3>先用三选一问题检查流程</h3>
           <p>选择一位承包商，按最低成本完成排班。示例与 MIPLIB 分开运行。</p>
-          <p>先选「仅基线」测试本机求解，再选「LLM 重构」测试模型服务。预期最优目标值为 5/2，原解回验通过。</p>
+          <p>先选「仅基线」测试本机求解，再选「LLM 重构」测试模型服务。预期最优目标值为 2.5，原解回验通过。</p>
           <button id="demoDefaults" class="link">勾选示例并设置 30 秒、1 线程、枚举上限 8</button>
         </div>
       </section>
@@ -92,12 +94,19 @@
             <label>CP 搜索<select id="cpSearch"><option value="free">自由搜索</option><option value="default">后端默认</option></select></label>
           </div>
           <label>统计时间点（秒）<input id="checkpoints" placeholder="自动，或输入 15, 60, 300"></label>
+          <div id="backendBlock">
+            <label>B 组求解入口<select id="backend"><option value="minizinc">MiniZinc · 精确整数化</option><option id="satOption" value="ortools">OR-Tools · 原生导入 MPS</option></select></label>
+            <p id="backendHint" class="muted"></p>
+          </div>
           <div id="liveFields">
             <div class="grid2">
               <label>修复次数上限<input type="number" id="repairs" min="0" required value="1"></label>
               <label>请求超时（秒）<input type="number" id="llmTimeout" min="1" required value="180"></label>
             </div>
             <label>矩阵上下文<select id="context"><option value="summary">结构摘要与按需查询</option><option value="mps">加 MPS 摘录</option><option value="fzn">加 FlatZinc 摘录</option><option value="both">加 MPS 和 FlatZinc 摘录</option></select></label>
+            <label>推理强度<select id="effort"><option value="">模型默认</option><option value="none">关闭 · none</option><option value="low">低 · low</option><option value="medium">中 · medium</option><option value="high">高 · high</option><option value="xhigh">极高 · xhigh</option></select></label>
+            <label class="row apart"><span>请求推理摘要</span><input type="checkbox" class="toggle" id="askSummary"></label>
+            <p class="muted" id="reasonHint"></p>
           </div>
           <label id="auditLabel">小规模枚举上限（0 为关闭）<input type="number" id="audit" min="0" value="0"></label>
         </details>

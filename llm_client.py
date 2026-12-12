@@ -23,6 +23,64 @@ def api_key_for(base_url):
     return key
 
 
+def _usage(data):
+    """Normalize provider-reported counts. Cached and reasoning tokens are subsets."""
+    usage = data.get("usage")
+
+    def count(*paths):
+        for path in paths:
+            value = usage
+            for field in path.split("."):
+                value = value.get(field) if isinstance(value, dict) else None
+            if type(value) is int and value >= 0:
+                return value
+        return None
+
+    return {
+        "input_tokens": count("input_tokens", "prompt_tokens"),
+        "output_tokens": count("output_tokens", "completion_tokens"),
+        "cached_tokens": count("input_tokens_details.cached_tokens", "prompt_tokens_details.cached_tokens"),
+        "reasoning_tokens": count("output_tokens_details.reasoning_tokens",
+                                  "completion_tokens_details.reasoning_tokens"),
+        "total_tokens": count("total_tokens"),
+    }
+
+
+def new_call_record():
+    """A fresh per-invocation sink. A client can serve unrelated cases or threads."""
+    return dict(model=None, wire_api=None, http_attempts=None, reasoning_effort=None,
+                summary_requested=False, reasoning_summary=None, usage=_usage({}))
+
+
+def _safe_metadata(value, secret):
+    if not isinstance(value, str) or not value:
+        return None
+    if secret:
+        value = value.replace(secret, "[redacted]")
+    value = re.sub(r"(?i)\b(?:sk-[\w.*-]+|bearer\s+\S+)", "[redacted]", value)
+    return re.sub(r"(?i)\b(?:api[_ -]?key|authorization)\s*[:=]\s*\S+", "[redacted]", value)
+
+
+def _public_summary(data, secret):
+    """Read only the public Responses summary_text fields, never reasoning content."""
+    parts = []
+    output = data.get("output")
+    if not isinstance(output, list):
+        return None
+    for item in output:
+        if not isinstance(item, dict) or item.get("type") != "reasoning":
+            continue
+        summaries = item.get("summary")
+        if not isinstance(summaries, list):
+            continue
+        for entry in summaries:
+            if isinstance(entry, dict) and entry.get("type") == "summary_text":
+                text = _safe_metadata(entry.get("text"), secret)
+                if text:
+                    parts.append(text)
+    return "\n\n".join(parts) or None
+
+
 class LLMRequestError(RuntimeError):
     def __init__(self, message, *, retryable):
         super().__init__(message)
@@ -77,7 +135,7 @@ def _response_text(data):
 
 class LLMClient:
     def __init__(self, base_url, api_key, model, timeout=600, wire_api="chat", timeout_option="--llm-timeout",
-                 *, json_mode=False):
+                 *, json_mode=False, reasoning_effort=None, reasoning_summary=False):
         self.base_url = base_url.rstrip("/") if base_url else ""
         self.api_key = api_key or ""
         self.model = model
@@ -85,9 +143,20 @@ class LLMClient:
         self.wire_api = wire_api   # chat=OpenAI /chat/completions; responses=GPT /responses
         self.timeout_option = timeout_option
         self.json_mode = json_mode
+        self.reasoning_effort = reasoning_effort
+        self.reasoning_summary = reasoning_summary
+        if reasoning_summary and wire_api != "responses":
+            raise ValueError("A reasoning summary requires the Responses API")
 
-    def chat(self, messages, temperature=1, max_tokens=None, reasoning_effort=None):
+    def chat(self, messages, temperature=1, max_tokens=None, reasoning_effort=None, *, record=None):
         """Run a single- or multi-turn conversation and return assistant text. Each modeling file has an independent conversation."""
+        if reasoning_effort is None:
+            reasoning_effort = self.reasoning_effort
+        if record is not None:
+            record.update(new_call_record())
+            record.update(model=_safe_metadata(self.model, self.api_key), wire_api=self.wire_api,
+                          reasoning_effort=reasoning_effort, summary_requested=self.reasoning_summary,
+                          http_attempts=0)
         native = is_openai_url(self.base_url)
         if native and not self.api_key:
             raise LLMRequestError("OpenAI API key required. Set OPENAI_API_KEY or enter it in the dashboard.",
@@ -106,9 +175,11 @@ class LLMClient:
                 payload["text"] = {"format": {"type": "json_object"}}
             if reasoning_effort:
                 payload["reasoning"] = {"effort": reasoning_effort}
+            if self.reasoning_summary:
+                payload.setdefault("reasoning", {})["summary"] = "auto"
             if max_tokens:
                 payload["max_output_tokens"] = max_tokens
-            return _response_text(self._post(f"{self.base_url}/responses", payload))
+            return _response_text(self._post(f"{self.base_url}/responses", payload, record))
         payload["messages"] = messages
         if native and self.json_mode:
             payload["response_format"] = {"type": "json_object"}
@@ -116,7 +187,7 @@ class LLMClient:
             payload["reasoning_effort"] = reasoning_effort
         if max_tokens:
             payload["max_completion_tokens" if native else "max_tokens"] = max_tokens
-        data = self._post(f"{self.base_url}/chat/completions", payload)
+        data = self._post(f"{self.base_url}/chat/completions", payload, record)
         try:
             choice = data["choices"][0]
             if choice.get("finish_reason") in ("content_filter", "length") or choice["message"].get("refusal"):
@@ -128,16 +199,27 @@ class LLMClient:
         except (KeyError, IndexError, TypeError, AttributeError) as error:
             raise LLMRequestError('Invalid LLM reply: ' + str(error), retryable=True) from error
 
-    def _post(self, url, payload):
+    def _post(self, url, payload, record=None):
+        if record is not None:
+            record["http_attempts"] = 1
         try:
-            return self._post_once(url, payload)
+            data = self._post_once(url, payload)
         except LLMHTTPError as e:
             # Reasoning models (such as the GPT-5 family) may reject temperature with HTTP 400.
             # If the error mentions temperature, remove that field and retry once.
             if e.status == 400 and "temperature" in e.body and "temperature" in payload:
                 payload = {k: v for k, v in payload.items() if k != "temperature"}
-                return self._post_once(url, payload)
-            raise
+                if record is not None:
+                    record["http_attempts"] += 1
+                data = self._post_once(url, payload)
+            else:
+                raise
+        if record is not None and isinstance(data, dict):
+            record["usage"] = _usage(data)
+            record["model"] = _safe_metadata(data.get("model"), self.api_key) or record["model"]
+            if self.reasoning_summary:
+                record["reasoning_summary"] = _public_summary(data, self.api_key)
+        return data
 
     def _post_once(self, url, payload):
         req = urllib.request.Request(

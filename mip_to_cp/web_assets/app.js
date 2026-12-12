@@ -263,7 +263,7 @@ async function changeReplay() {
   state.replayNames = new Set();
   $('replayHint').textContent = '请选择含 C 组模型的历史实验。';
   if (id) {
-    const {report} = await api(runPath(id));
+    const {report} = await api(runPath(id)+'?view=summary');
     if (state.mode !== 'replay' || $('replay').value !== id) return;
     state.replayNames = new Set(asCases(report).filter(canReplay).map(r=>r.instance));
     $('replayHint').textContent = `本次记录含 ${state.replayNames.size} 个可复用候选，已勾选当前集合内可用的算例。`;
@@ -286,7 +286,20 @@ function updateMode() {
   $('rightLabel').textContent = baseline ? '逐行线性翻译' : live ? 'LLM 重构模型' : '冻结的重构模型';
   const needsFzn = live && ['fzn','both'].includes($('context').value);
   if (needsFzn) $('linear').checked = true;
+  if (needsFzn) $('backend').value='minizinc';
   $('linear').disabled = needsFzn;
+  $('backendBlock').hidden = !baseline && !$('linear').checked;
+  $('backend').disabled = needsFzn || $('backendBlock').hidden;
+  const native = $('backend').value==='ortools' && !$('backend').disabled;
+  $('cpSearch').disabled=baseline && native;
+  if (baseline && native) $('rightLabel').textContent='OR-Tools 原生导入 MPS';
+  $('backendHint').textContent=needsFzn ? '提供 FZN 摘录时使用 MiniZinc。' :
+    native ? 'B 由 OR-Tools 自动缩放，结果按原 MPS 回验。C 仍用精确整数化。' :
+    state.config?.native_sat ? '' : '原生入口需要 Python 版 OR-Tools。Mac 可用 bash scripts/mac.sh native 启动。';
+  const allowSummary = $('wire').value==='responses' && $('effort').value!=='none';
+  $('askSummary').disabled=!live || !allowSummary;
+  $('reasonHint').textContent=allowSummary ? '仅记录接口公开的摘要。可用性取决于模型和推理强度。' :
+    '请求摘要需使用支持推理的 Responses 模型。';
   $('formError').textContent = '';
   const connected = $('baseUrl').value.trim() && $('model').value.trim();
   $('connectionState').textContent = connected ? '已填写' : '待设置';
@@ -319,7 +332,7 @@ $('mode').onclick = event => {
   if (event.target.dataset.value) chooseMode(event.target.dataset.value).catch(showError);
 };
 $('replay').onchange = () => changeReplay().catch(showError);
-for (const key of ['linear','context','baseUrl','model']) $(key).oninput = updateMode;
+for (const key of ['linear','context','baseUrl','model','backend','effort','wire']) $(key).oninput = updateMode;
 $('baseUrl').addEventListener('input', () => { $('key').value=''; });
 $('openai').onclick = () => {
   const preset=state.config.openai;
@@ -358,9 +371,11 @@ $('settings').onsubmit = async event => {
     ...state.paths, mode:state.mode, scope:state.scope, names:[...state.selected], checkpoints,
     seconds:Number($('seconds').value), workers:Number($('workers').value), seed:Number($('seed').value),
     cp_search:$('cpSearch').value, skip_linear:state.mode!=='baseline' && !$('linear').checked,
+    linear_backend:$('backend').disabled?'minizinc':$('backend').value,
     audit_limit:state.mode==='baseline'?0:Number($('audit').value)
   };
   if (live) Object.assign(params,{
+    reasoning_effort:$('effort').value, reasoning_summary:!$('askSummary').disabled && $('askSummary').checked,
     matrix_context:$('context').value, repairs:Number($('repairs').value),
     base_url:$('baseUrl').value.trim(), llm_model:$('model').value.trim(),
     llm_timeout:Number($('llmTimeout').value), api_key:$('key').value, wire_api:$('wire').value
@@ -408,6 +423,28 @@ function table(headers, rows) {
   return `<div class="scroll"><table><thead><tr>${headers.map(h=>`<th>${escapeHTML(h)}</th>`).join('')}</tr></thead>
     <tbody>${rows.map(row=>`<tr>${row.map(cell=>`<td>${cell}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 }
+// Keep exact fractions in JSON. Use decimal long division (no binary float or lost integer digits).
+function objectiveCell(value) {
+  if (value==null) return '—';
+  const raw=String(value);
+  const match=/^(-?)(\d+)\/(\d+)$/.exec(raw);
+  if (!match || raw.length>600) return escapeHTML(raw);
+  const n=BigInt(match[2]), d=BigInt(match[3]);
+  if (!d) return '—';
+  let remainder=n%d, tail='';
+  while (remainder && tail.length<12) {
+    remainder*=10n;
+    tail+=String(remainder/d);
+    remainder%=d;
+  }
+  // Tiny or repeating values must not be mistaken for exact zero or a rounded bound.
+  if (remainder) {
+    const approx=Number(n)/Number(d);
+    if (!Number.isFinite(approx) || approx===0) return escapeHTML(raw);
+    return `<span title="${raw}">≈${match[1]}${Number(approx.toPrecision(12))}</span>`;
+  }
+  return `<span title="${raw}">${match[1]}${n/d}${tail?'.'+tail:''}</span>`;
+}
 function groupDetail(report) {
   const groups = report.groups || {};
   const keys = ['A','C','B'].filter(k=>groups[k]);
@@ -415,16 +452,16 @@ function groupDetail(report) {
   const metrics = keys.map(k=>{
     const group = groups[k];
     const verification = group.verification === 'PASS' ? '通过' : group.verification === 'FAIL' ? '失败' : '无解可验';
-    return [k,label(group.status),escapeHTML(group.original_objective ?? '—'),escapeHTML(group.original_bound ?? '—'),
+    return [k,label(group.status),objectiveCell(group.original_objective),objectiveCell(group.original_bound),
             seconds(group.first_solution_seconds),seconds(group.seconds),verification];
   });
   const points = [...new Set(keys.flatMap(k=>(groups[k].performance?.checkpoints||[]).map(p=>p.seconds)))].sort((a,b)=>a-b);
   const snapshots = points.map(t=>[`${t} s`, ...keys.map(k=>{
     const point=groups[k].performance?.checkpoints?.find(p=>p.seconds===t);
     if (!point) return '—';
-    const value = escapeHTML(point.original_objective ?? '—');
+    const value = objectiveCell(point.original_objective);
     const mark = point.incumbent_status==='solver_reported'?' *':'';
-    return `${value}${mark} / ${escapeHTML(point.original_bound ?? '—')}`;
+    return `${value}${mark} / ${objectiveCell(point.original_bound)}`;
   })]);
   const attempts = (report.attempts || []).map((trial,i)=>{
     const description = [trial.mapping,trial.justification].filter(Boolean).join('\n\n');
@@ -436,25 +473,41 @@ function groupDetail(report) {
       ${description?`<pre>${escapeHTML(description)}</pre>`:''}
       ${trial.mapping_file?`<p>映射文件 ${escapeHTML(trial.directory)}/mapping.json</p>`:''}</details>`;
   }).join('');
+  const comparison = groups.A && groups.B && !groups.C ? 'A / B 基线对照' : comparisonText[primary.outcome] || '单例结果';
+  const errors=keys.map(k=>{
+    const g=groups[k];
+    const msg=g.verification_error || g.contradiction || (g.audit?.status==='FAIL' && g.audit.diagnostic) ||
+        (['ERROR','UNAVAILABLE'].includes(g.status) && g.diagnostic);
+    const originalUnits=k==='A' || (k==='B' && g.numeric_mode==='ortools_mip_scaling');
+    const reported=originalUnits && g.objective!=null && g.verification==='FAIL' ?
+        `求解器报告目标 ${objectiveCell(g.objective)}，原解回验失败。 `:'';
+    return msg?`<p class="error">${k} · ${reported}${escapeHTML(msg)}</p>`:'';
+  }).join('');
   return `<h2>${escapeHTML(report.instance)}</h2>
-    <p>${label(report.status)} · ${escapeHTML(comparisonText[primary.outcome] || '单例结果')} · ${fmt(report.limit_seconds)} s / 组</p>
+    <p>${label(report.status)} · ${escapeHTML(comparison)} · ${fmt(report.limit_seconds)} s / 组</p>
     ${report.diagnostic?`<p class="error">${escapeHTML(report.diagnostic)}</p>`:''}
     <div class="block">${table(['组','求解状态','目标值','界','首解','墙钟','原解回验'],metrics)}</div>
-    ${points.length?`<h3 class="block">分时目标值 / 界</h3>${table(['时间',...keys],snapshots)}<p>* 为求解器报告的中间解。所有数值均用原模型单位。</p>`:''}
+    ${errors}
+    ${groups.B?.numeric_mode==='ortools_mip_scaling'?'<p>B 由 OR-Tools 直接读取 MPS 并自动缩放。该入口不提供首解时间，最优状态受数值容差影响。</p>':''}
+    ${points.length?`<details class="block"><summary>分时目标值 / 界 <small>${points.length} 个时间点</small></summary>${table(['时间',...keys],snapshots)}<p>* 为求解器报告的中间解。数值使用原模型单位，悬停在小数上可查看原分数。</p></details>`:''}
     ${groups.C?`<div class="stats block">${metric('生成总耗时', seconds(report.candidate_generation_seconds))}
       ${metric('C 路线耗时',seconds(primary.candidate_route_seconds))}${metric('A / C 求解用时比',primary.A_over_C_wall_time!=null ? primary.A_over_C_wall_time.toFixed(2)+'×':'—')}
       ${metric('A / C 路线用时比',primary.A_over_C_route_time!=null ? primary.A_over_C_route_time.toFixed(2)+'×':'—')}</div>
       <p>用时比大于 1 表示 C 更快。C 的界与最优证明针对候选模型，原解回验只检查返回的赋值。</p>`:''}
     ${report.replay?.generation_seconds!=null?`<p>冻结候选最初生成用时 ${seconds(report.replay.generation_seconds)}，本次单列。</p>`:''}
-    ${attempts?`<h3 class="block">候选与修复</h3>${attempts}`:''}
+    ${tracePanel(report,state.runId)}
+    ${attempts?`<details><summary>候选与修复 <small>${report.attempts.length} 轮</small></summary>${attempts}</details>`:''}
     <details><summary>求解参数与输入资料</summary><pre>${escapeHTML(JSON.stringify({protocol:report.protocol,evidence:report.evidence,
       solvers:keys.map(key=>({group:key,options:groups[key].applied_options,version:groups[key].version||groups[key].solver_version}))},null,2))}</pre></details>`;
 }
+function batchGroupLabel(key, rows) {
+  if (key==='B' && rows.some(row=>row.B?.numeric_mode==='ortools_mip_scaling')) return 'B · 原生 SAT';
+  return {A:'A · HiGHS',C:'C · 重构 CP',B:'B · 线性 CP'}[key];
+}
 function drawAggregate(report, rows) {
-  const total = rows.length;
   const outcomes = report.primary_comparison?.outcome_counts || {};
   const paired = report.primary_comparison?.matched_optimal_pairs;
-  const showAC = rows.some(row=>row.A && row.C);
+  const showAC = rows.some(row=>row.A) && rows.some(row=>row.C);
   const keys = ['A','C','B'].filter(k=>rows.some(row=>row[k]));
   const cuts = report.performance?.checkpoints || [];
   const main = report.primary_comparison;
@@ -464,25 +517,115 @@ function drawAggregate(report, rows) {
     rates.push(['含转换、生成和各轮求解', Number(main.C_route_faster), percent(main.C_route_faster_fraction_of_selected),
       percent(main.C_route_faster_fraction_of_matched)]);
   }
-  const proportions = showAC && paired!=null ? `<h3 class="block">A / C 用时对照</h3>
+  const proportions = showAC && paired!=null ? `
     ${table(['计时范围','C 更快例数','占已统计算例','占可比配对'],rates)}
     <p>仅比较双方证优、回验通过且目标一致的算例。缺少路线用时的配对不参与第二行比较。</p>
     ${rows.some(row=>row.candidate_source==='frozen_run')?'<p>复用模型时，生成用时计为零。</p>':''}
     ${main.C_unchanged_models?`<p>有 ${Number(main.C_unchanged_models)} 例 C 模型与线性基线的文本相同。</p>`:''}` : '';
+  const reviewCount = rows.filter(needsReview).length;
   const metrics = showAC && paired!=null ?
-    `${metric('同值证优配对',paired)}${metric('C 用时更短',outcomes.C_faster||0)}${metric('仅 C 证优',outcomes.C_only_optimal||0)}${metric('仅 A 证优',outcomes.A_only_optimal||0)}` :
+    `${metric('同值证优配对',paired)}${metric('C 求解更快',outcomes.C_faster||0)}${metric('仅 C 证优',outcomes.C_only_optimal||0)}${metric('仅 A 证优',outcomes.A_only_optimal||0)}` :
     keys.map(k=>metric(`${k} · 最终回验通过`,rows.filter(row=>row[k]?.verification==='PASS').length)).join('');
-  const cases = rows.map(row=>[
-    `<button class="case-name" data-case="${escapeHTML(row.instance)}">${escapeHTML(row.instance)}</button>`,
-    escapeHTML(row.subtier || row.tier || '—'),...keys.map(k=>row[k]?`${label(row[k].status)} · ${escapeHTML(row[k].original_objective ?? '—')}`:'—'),
-    row.status!=='COMPLETED' && !row.C ? label(row.status) : escapeHTML(comparisonText[row.primary_comparison?.outcome] || resultText[row.status] || row.status)
-  ]);
-  return `<div class="stats block">${metric('算例数',total)}${metrics}</div>${proportions}
-    ${cuts.length?`<div class="row apart block"><h3>预算内表现</h3><select id="cut" aria-label="选择统计时间点">
+  const tiers=[...new Set(rows.map(row=>row.subtier||row.tier).filter(Boolean))].sort();
+  const filters = showAC ? ['C_faster','A_faster','tie','C_only_optimal','A_only_optimal','neither_optimal','excluded','unavailable'] : [];
+  return `<div class="stats block">${metrics}${metric('需检查',reviewCount)}</div>
+    ${proportions || cuts.length ? `<details id="compareDetails"><summary>${proportions?'A / C 用时对照与分时统计':'分时统计'}</summary>
+      ${proportions}
+      ${cuts.length?`<div class="row apart block"><h3>预算内表现</h3><select id="cut" aria-label="选择统计时间点">
         ${cuts.map((c,i)=>`<option value="${i}" ${i===cuts.length-1?'selected':''}>${Number(c.seconds)} 秒</option>`).join('')}</select></div>
         <div id="budget"></div>`:''}
-    <h3 class="block">算例结果</h3>
-    ${table(['算例','优先级',...keys.map(k=>({A:'A · HiGHS',B:'B · 线性 CP',C:'C · 重构 CP'}[k])),'对照结果'],cases)}`;
+    </details>`:''}
+    <div class="row apart block"><h3>算例结果</h3>
+      ${showAC && keys.includes('B')?'<label><input type="checkbox" id="includeB"> 显示 B 组</label>':''}
+    </div>
+    <div id="batchTools" class="row">
+      <input id="batchSearch" type="search" placeholder="搜索算例名" aria-label="搜索结果中的算例名">
+      <select id="batchOutcome" aria-label="筛选对照结果"><option value="">全部结果</option>
+        <option value="review">需检查 (${reviewCount})</option>
+        ${filters.map(k=>`<option value="${k}">${comparisonText[k]} (${outcomes[k]||0})</option>`).join('')}</select>
+      <select id="batchTier" aria-label="筛选优先级"><option value="">全部优先级</option>
+        ${tiers.map(t=>`<option>${escapeHTML(t)}</option>`).join('')}</select>
+      <select id="batchSort" aria-label="排序"><option value="">实验顺序</option>
+        ${showAC?'<option value="speed">A/C 用时比 ↓</option><option value="route">含生成用时比 ↓</option>':''}
+        ${keys.includes('C')?'<option value="generation">生成耗时 ↓</option>':''}
+        <option value="name">名称升序</option></select>
+    </div>
+    <div id="batchTable"></div>
+    <div class="row apart pages"><span id="batchCount" aria-live="polite"></span>
+      <div class="row"><button id="batchPrev" class="outlined">上一页</button>
+      <span id="batchPage"></span><button id="batchNext" class="outlined">下一页</button></div>
+    </div>`;
+}
+
+function needsReview(row) {
+  return row.status!=='COMPLETED' || row.primary_comparison?.outcome==='excluded' ||
+    ['A','B','C'].some(k=>row[k]?.verification==='FAIL' || ['ERROR','UNAVAILABLE'].includes(row[k]?.status));
+}
+
+function initBatch(rows, saved) {
+  const limit=10;
+  let page=saved.page||0;
+  const keys=['A','C','B'].filter(k=>rows.some(row=>row[k]));
+  const compare=keys.includes('A') && keys.includes('C');
+  function render() {
+    const query=$('batchSearch').value.trim().toLowerCase(), tier=$('batchTier').value;
+    const outcome=$('batchOutcome').value, sort=$('batchSort').value;
+    const selected=rows.filter(row=>row.instance.toLowerCase().includes(query) &&
+      (!tier || (row.subtier||row.tier)===tier) &&
+      (!outcome || (outcome==='review'?needsReview(row):(row.primary_comparison?.outcome||'unavailable')===outcome)));
+    const score=row=>sort==='generation'?row.candidate_generation_seconds:
+      row.primary_comparison?.[sort==='route'?'A_over_C_route_time':'A_over_C_wall_time'];
+    if (sort==='name') selected.sort((a,b)=>a.instance.localeCompare(b.instance));
+    else if (sort) selected.sort((a,b)=>(score(b)??-1)-(score(a)??-1));
+    const pages=Math.ceil(selected.length/limit);
+    page=Math.max(0,Math.min(pages-1,page));
+    $('batchPage').dataset.page=page;
+    $('batchPage').textContent=pages?`${page+1} / ${pages}`:'—';
+    $('batchPrev').disabled=!page;
+    $('batchNext').disabled=page+1>=pages;
+    $('batchCount').textContent=`筛选结果 ${selected.length} / ${rows.length} 例`;
+    const shown=keys.filter(k=>k!=='B' || !$('includeB') || $('includeB').checked);
+    const headers=['算例','优先级',...shown.map(k=>batchGroupLabel(k,rows)),
+      compare?'对照结果':'状态'];
+    const data=selected.slice(page*limit,(page+1)*limit).map(row=>{
+      const outcome=row.primary_comparison?.outcome;
+      const ratio=row.primary_comparison?.A_over_C_wall_time;
+      const detail=compare && outcome && outcome!=='unavailable' ? comparisonText[outcome] : resultText[row.status];
+      const color=needsReview(row)?'failed':outcome==='C_faster'?'c':outcome==='A_faster'?'a':'stopped';
+      const extra=sort==='generation'?seconds(row.candidate_generation_seconds):
+        sort==='route'?ratioText(row.primary_comparison?.A_over_C_route_time):ratioText(ratio);
+      return [`<button class="case-name" data-case="${escapeHTML(row.instance)}">${escapeHTML(row.instance)}</button>`,
+        escapeHTML(row.subtier||row.tier||'—'),...shown.map(k=>{
+          const g=row[k];
+          if (!g) return '—';
+          const status=g.verification==='FAIL'?'<span class="error">回验失败</span>':label(g.status);
+          const obj=g.original_objective==null?'':`<small>目标 ${objectiveCell(g.original_objective)}</small>`;
+          return `${status} · ${seconds(g.seconds)}${obj}`;
+        }),
+        `<span class="badge ${color}">${escapeHTML(detail||row.status)}</span>${extra?`<small>${extra}</small>`:''}`];
+    });
+    if (sort==='generation') headers[headers.length-1]='对照 / 生成用时';
+    if (sort==='route') headers[headers.length-1]='对照 / 路线比';
+    $('batchTable').innerHTML=data.length ? table(headers,data) : '<p class="empty">没有符合条件的结果。</p>';
+  }
+  function ratioText(value) {
+    return value==null?'':`A/C ${Number(value.toPrecision(3))}×`;
+  }
+  for (const el of $('batchTools').children) {
+    if (saved[el.id]) el.value=saved[el.id];
+    el.oninput=()=>{page=0;render();};
+  }
+  if ($('includeB')) {
+    $('includeB').checked=!!saved.includeB;
+    $('includeB').onchange=render;
+  }
+  $('batchPrev').onclick=()=>{page--;render();};
+  $('batchNext').onclick=()=>{page++;render();};
+  render();
+  if (saved.focus) {
+    $('batchSearch').focus({preventScroll:true});
+    $('batchSearch').setSelectionRange(...saved.focus);
+  }
 }
 function renderBudget() {
   const cut = state.report.performance.checkpoints[Number($('cut').value)];
@@ -492,7 +635,7 @@ function renderBudget() {
     const counts=cut.groups[k];
     const proven=counts.proven_optimal;
     const found=counts.verified+counts.solver_reported;
-    return `<div class="rate"><span>${{A:'A · HiGHS',B:'B · 线性 CP',C:'C · 重构 CP'}[k]}</span>
+    return `<div class="rate"><span>${batchGroupLabel(k,state.report.cases)}</span>
       <div class="bar"><span style="width:${100*proven/total}%"></span><span style="width:${100*(found-proven)/total}%"></span></div><div>${proven} / ${found} 例</div></div>`;
   });
   const pair = cut.pairs.A_C;
@@ -508,6 +651,17 @@ function drawReport(job) {
   const running=job.status==='running';
   const repeat=rows.some(canReplay);
   const lastCut = $('cut')?.value;
+  const saved={};
+  if ($('batchTools') && $('report').dataset.runId===job.id) {
+    for (const el of $('batchTools').children) saved[el.id]=el.value;
+    saved.page=Number($('batchPage').dataset.page);
+    saved.includeB=$('includeB')?.checked;
+    saved.details=$('compareDetails')?.open;
+    const search=$('batchSearch');
+    if (document.activeElement===search) saved.focus=[search.selectionStart,search.selectionEnd];
+  }
+  $('report').dataset.runId=job.id;
+  $('report').dataset.done=running?'no':'yes';
   const expanded = $('jobLog')?.open;
   state.report = report;
   $('report').innerHTML = `<div class="row apart"><div><h2 class="run-id">${escapeHTML(job.id)}</h2>
@@ -517,9 +671,11 @@ function drawReport(job) {
       ${!running && repeat?'<button class="primary" id="repeat">复用模型</button>':''}</div></div>
     ${running && job.log ? `<p>${escapeHTML(job.log.trim().split('\n').at(-1))}</p>` : ''}
     ${running?`<progress value="${job.completed}" max="${job.total}"></progress>`:''}
-    ${job.log?`<details id="jobLog" class="block" ${expanded||job.status==='failed'?'open':''}><summary>运行日志</summary><pre>${escapeHTML(job.log)}</pre></details>`:''}
+    ${job.log?`<details id="jobLog" class="block" ${expanded||(!report?.cases && job.status==='failed')?'open':''}><summary>运行日志</summary><pre>${escapeHTML(job.log)}</pre></details>`:''}
     ${!report?`<div class="empty">${running?'正在求解，完成首例后显示统计。':'还没有生成结果。'}</div>`:
       report.cases?drawAggregate(report,rows):`<div class="block">${groupDetail(report)}</div>`}`;
+  if (report?.cases) initBatch(rows,saved);
+  if (saved.details && $('compareDetails')) $('compareDetails').open=true;
   if ($('cut')) {
     if (lastCut && Number(lastCut)<$('cut').options.length) $('cut').value=lastCut;
     $('cut').onchange=renderBudget;
@@ -546,9 +702,14 @@ function drawReport(job) {
     state.page=0;
     await chooseMode('replay',job.id).catch(showError);
   };
-  if ($('download')) $('download').onclick=()=>{
+  if ($('download')) $('download').onclick=async()=>{
+    let full=report;
+    if (report.compact) {
+      try { full=(await api(runPath(job.id))).report; }
+      catch (error) { showError(error); return; }
+    }
     const link=document.createElement('a');
-    const url=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));
+    const url=URL.createObjectURL(new Blob([JSON.stringify(full,null,2)],{type:'application/json'}));
     link.href=url;
     link.download=job.id+'.json';
     link.click();
@@ -568,7 +729,7 @@ $('report').addEventListener('click', async event=>{
   }
 });
 let renderVersion = 0;
-async function showHistory() {
+async function showHistory(poll=false) {
   $('lessonsPane').hidden=true;
   $('lessonsTab').classList.remove('on');
   $('newPane').hidden=true;
@@ -586,10 +747,15 @@ async function showHistory() {
       $('report').innerHTML='<div class="empty">从「新建实验」开始一次运行，也可以将已有的实验目录放入 runs/。</div>';
       return;
     }
-    const job=await api(runPath(state.runId));
+    // Another experiment may be running. Leave this completed report and its open trace intact.
+    if (poll===true && $('report').dataset.runId===state.runId && $('report').dataset.done==='yes') {
+      if (state.active) state.poll=setTimeout(()=>showHistory(true),3000);
+      return;
+    }
+    const job=await api(runPath(state.runId)+'?view=summary');
     if (version!==renderVersion) return;
     drawReport(job);
-    if (state.active) state.poll=setTimeout(showHistory,3000);
+    if (state.active) state.poll=setTimeout(()=>showHistory(true),3000);
   } catch(error) { showError(error); }
 }
 function showNew() {
@@ -700,6 +866,7 @@ $('lessonsTab').onclick=async()=>{
 async function init() {
   const config=await api('config');
   state.config=config;
+  $('satOption').disabled=!config.native_sat;
   state.tiers=config.tiers;
   $('demo').hidden=!config.demo;
   if (config.demo && (!config.exists.index || !config.exists.instances)) {

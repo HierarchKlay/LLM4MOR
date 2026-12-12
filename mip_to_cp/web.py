@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -18,12 +19,14 @@ from zipfile import BadZipFile
 from llm_client import api_key_for, is_openai_url
 from .catalog import SUBTIERS, catalog_rows, select_rows
 from .experiment import save_json
+from .trace import read_trace
 
 
 _ASSETS = Path(__file__).with_name('web_assets')
 _OPENAI = 'https://api.openai.com/v1'
 _DEMO = Path('example/mip_to_cp')
-_CONTENT_TYPES = {'index.html': 'text/html', 'app.js': 'text/javascript', 'style.css': 'text/css'}
+_CONTENT_TYPES = {'index.html': 'text/html', 'app.js': 'text/javascript', 'style.css': 'text/css',
+                  'trace.js': 'text/javascript', 'trace.css': 'text/css'}
 _DEFAULTS = {
     'index': '../data/miplib2017/index/MIPLIB2017_index.csv',
     'instances': '../data/miplib2017/instances',
@@ -123,6 +126,7 @@ class Dashboard:
         except ValueError:
             base = ''
         return {**_DEFAULTS, 'exists': exists, 'tiers': SUBTIERS, 'base_url': base,
+                'native_sat': find_spec('ortools') is not None,
                 'llm_model': os.environ.get('LLM_MODEL', ''),
                 'demo': (self.repository / _DEMO / 'choice.mps').is_file(),
                 'openai': {'base_url': _OPENAI, 'model': 'gpt-5.4-mini', 'wire_api': 'responses',
@@ -259,6 +263,16 @@ class Dashboard:
         if mode == 'live':
             args.extend(['--live', '--wire-api', _string(params, 'wire_api', 'chat'),
                          '--matrix-context', _string(params, 'matrix_context', 'summary')])
+            effort = _string(params, 'reasoning_effort')
+            summary = params.get('reasoning_summary', False)
+            if effort not in ('', 'none', 'low', 'medium', 'high', 'xhigh') or type(summary) is not bool:
+                raise ValueError('请选择有效的推理设置')
+            if summary and (params.get('wire_api') != 'responses' or effort == 'none'):
+                raise ValueError('请在 Responses 接口下启用推理，再请求摘要')
+            if effort:
+                args.extend(['--reasoning-effort', effort])
+            if summary:
+                args.append('--reasoning-summary')
         # Preserve the offline launcher's -S/PYTHONPATH or -E/-s environment.
         flags = [flag for enabled, flag in ((sys.flags.no_site, '-S'), (sys.flags.ignore_environment, '-E'),
                                              (sys.flags.no_user_site, '-s')) if enabled]
@@ -276,6 +290,15 @@ class Dashboard:
             raise ValueError('基线或需要 FZN 的实验应启用 B 组')
         if skip:
             args.append('--skip-linear')
+        backend = _string(params, 'linear_backend', 'minizinc')
+        if backend not in ('minizinc', 'ortools'):
+            raise ValueError('请选择有效的 B 组求解入口')
+        if backend == 'ortools':
+            if skip or mode == 'live' and context in ('fzn', 'both'):
+                raise ValueError('原生导入需要启用 B 组，且无法提供 FZN 摘录')
+            if find_spec('ortools') is None:
+                raise ValueError('当前 Python 环境缺少 ortools。Mac 可运行 bash scripts/mac.sh native')
+            args.extend(['--linear-backend', backend])
         cp_search = _string(params, 'cp_search', 'free')
         if cp_search not in ('free', 'default'):
             raise ValueError('请选择有效的搜索模式')
@@ -369,7 +392,23 @@ class Dashboard:
         watcher.join(timeout=5)
         return {'id': run_id, 'status': 'stopped'}
 
-    def detail(self, run_id, *, include_report=True):
+    @staticmethod
+    def _batch_overview(report):
+        """Do not transfer the protocol and per-solver time series for every row."""
+        rows = []
+        for row in report['cases']:
+            fields = ('instance', 'tier', 'subtier', 'candidate_source', 'candidate_generation_seconds',
+                      'diagnostic', 'status', 'primary_comparison')
+            item = {k: row[k] for k in fields if k in row}
+            for name in ('A', 'B', 'C'):
+                if name in row:
+                    fields = ('status', 'verification', 'original_objective', 'seconds', 'kind', 'numeric_mode')
+                    item[name] = {k: row[name][k] for k in fields if k in row[name]}
+            rows.append(item)
+        return {**{k:report[k] for k in ('scope','outcomes','primary_comparison','performance') if k in report},
+                'cases': rows, 'compact': True}
+
+    def detail(self, run_id, *, include_report=True, compact=False):
         path = self._run_path(run_id)
         with self.lock:
             state = self.job[1].copy() if self.job and self.job[1]['id'] == run_id else None
@@ -397,7 +436,7 @@ class Dashboard:
                          status='failed' if failed else 'completed')
         state['completed'] = completed
         if include_report:
-            state['report'] = report
+            state['report'] = (self._batch_overview(report) if compact and report and 'cases' in report else report)
         else:
             state.pop('log', None)
         return state
@@ -491,9 +530,16 @@ class _Handler(BaseHTTPRequestHandler):
         elif path == '/api/lessons':
             return self._send(200, app.lessons())
         elif len(parts) == 4 and parts[1:3] == ['api', 'runs']:
-            return self._send(200, app.detail(parts[3]))
+            compact = parse_qs(request.query).get('view') == ['summary']
+            return self._send(200, app.detail(parts[3], compact=compact))
         elif len(parts) == 6 and parts[1:3] == ['api', 'runs'] and parts[4] == 'cases':
             return self._send(200, app.case(parts[3], parts[5]))
+        elif len(parts) == 7 and parts[1:3] == ['api', 'runs'] and parts[4] == 'cases' and parts[6] == 'trace':
+            root = app._run_path(parts[3])
+            name = _component(parts[5])
+            directory = root if (root / 'report.json').is_file() else root / name
+            params = {k: v[0] for k, v in parse_qs(request.query, keep_blank_values=True).items()}
+            return self._send(200, read_trace(directory, name, params))
         elif path == '/' or (len(parts) == 2 and parts[1] in _CONTENT_TYPES):
             name = parts[1] or 'index.html'
             return self._send(200, (_ASSETS / name).read_bytes(), _CONTENT_TYPES[name])

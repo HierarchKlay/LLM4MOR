@@ -51,6 +51,46 @@ class DashboardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.app.start(dict(mode='baseline', names=['missing']))
 
+    def test_compact_batch_keeps_outcomes_and_full_export_separate(self):
+        root = self.app.runs / 'many'
+        root.mkdir()
+        row = dict(instance='choice', status='COMPLETED', tier='P2', subtier='P2a',
+                   primary_comparison={'outcome':'C_faster', 'A_over_C_wall_time':2},
+                   protocol={'version':4}, candidate_generation_seconds=3,
+                   C=dict(status='OPTIMAL', verification='PASS', seconds=1, kind='optimality_only',
+                          original_objective='5/2', performance={'checkpoints':[{'seconds':60}]}))
+        data = dict(cases=[row, {'instance':'missing', 'status':'MISSING_INPUT'}],
+                    outcomes={'MISSING_INPUT':1}, performance={'checkpoints':[]})
+        (root / 'batch.json').write_text(json.dumps(data))
+        report = self.app.detail('many', compact=True)['report']
+        self.assertTrue(report['compact'])
+        item, missing = report['cases']
+        self.assertEqual(missing, data['cases'][1])
+        self.assertEqual(report['performance'], data['performance'])
+        self.assertEqual(item['primary_comparison'], row['primary_comparison'])
+        self.assertEqual(item['C']['kind'], 'optimality_only')
+        self.assertEqual(item['C']['original_objective'], '5/2')
+        self.assertNotIn('protocol', item)
+        self.assertNotIn('performance', item['C'])
+        self.assertEqual(self.app.detail('many')['report'], data)
+
+    def test_native_web_options_and_public_summary(self):
+        params = dict(mode='live', names=['choice'], wire_api='responses', linear_backend='ortools',
+                      reasoning_summary=True, reasoning_effort='medium', llm_model='stub',
+                      base_url='http://localhost:8000/v1')
+        with patch('mip_to_cp.web.find_spec', return_value=object()):
+            cmd, _, _ = self.app._command(params, self.app.runs / 'new')
+            args = interface().parse_args(cmd[cmd.index('mip_to_cp') + 1:])
+            self.assertEqual(args.linear_backend, 'ortools')
+            self.assertTrue(args.reasoning_summary)
+            self.assertEqual(args.reasoning_effort, 'medium')
+            for change in (dict(wire_api='chat'), dict(matrix_context='fzn'), dict(skip_linear=True)):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    self.app._command({**params, **change}, self.app.runs / 'new')
+        with patch('mip_to_cp.web.find_spec', return_value=None):
+            with self.assertRaisesRegex(ValueError, 'ortools'):
+                self.app._command(params, self.app.runs / 'new')
+
     def test_server_never_returns_key_or_reuses_it_on_another_endpoint(self):
         params = dict(mode='live', names=['choice'], cp_search='default', seconds=20, seed=5,
                       checkpoints=[2, 10], skip_linear=True, matrix_context='mps')

@@ -92,7 +92,7 @@ class Model:
     costs: list[Fraction]
     constant: Fraction
     objective_scale: int
-    _data: dict
+    _data: dict | None
     derived_bound_count: int = 0
 
     def verify(self, values: list[int]) -> Fraction:
@@ -111,6 +111,11 @@ class Model:
     def describe(self) -> dict:
         """Bounded structural summary with sparse examples in the canonical DZN units."""
         data = self._data
+        if data is None:
+            return dict(sense=self.sense, n_variables=len(self.names), n_constraints=len(self.rows),
+                        n_nonzeros=sum(len(row.terms) for row in self.rows), n_binary=self.bounds.count((0, 1)),
+                        derived_bound_count=self.derived_bound_count, objective_scale=1,
+                        representation='original_mps')
         columns = _families(self.names)
         rows = _families((row.name for row in self.rows), data["row_start"])
         examples = []
@@ -146,6 +151,8 @@ class Model:
                     objective_examples=objective, variable_examples=variables, row_examples=examples)
 
     def write_linear(self, directory: Path) -> None:
+        if self._data is None:
+            raise ValueError("No MiniZinc data was requested for this MPS")
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         solve = "minimize" if self.sense == "min" else "maximize"
@@ -443,7 +450,7 @@ class _Reader:
         else:
             raise UnsupportedModel(f"unsupported MPS record in {self.section or 'preamble'}: {s}")
 
-    def finish(self):
+    def finish(self, *, prepare_minizinc=True):
         if not {"ROWS", "COLUMNS", "ENDATA"} <= self.seen or not self.columns:
             raise UnsupportedModel("missing ROWS, COLUMNS, ENDATA, or variables")
         objectives = [r for r, t in self.row_types.items() if t == "N"]
@@ -461,11 +468,11 @@ class _Reader:
                 for n, k in self.row_types.items() if n != obj]
         names = list(self.columns)
         bounds, derived = _finite_domains(names, raw_bounds, rows)
-        scale, data = _scaled_data(bounds, rows, costs, constant)
+        scale, data = _scaled_data(bounds, rows, costs, constant) if prepare_minizinc else (1, None)
         return Model(names, self.sense or "min", bounds, rows, costs, constant, scale, data, derived_bound_count=derived)
 
 
-def read_mps(path) -> Model:
+def read_mps(path, *, prepare_minizinc=True) -> Model:
     path = Path(path)
     opener = gzip.open if path.suffix.lower() == ".gz" else open
     reader = _Reader()
@@ -475,4 +482,4 @@ def read_mps(path) -> Model:
                 reader.line(line)
             except UnsupportedModel as exc:
                 raise UnsupportedModel(f"{path.name}:{lineno}: {exc}") from exc
-    return reader.finish()
+    return reader.finish(prepare_minizinc=prepare_minizinc)

@@ -231,3 +231,12 @@ progress {width:100%;accent-color:var(--teal);height:9px;display:block;margin:16
 @media (max-width:365px) {
   .mark {display:none}
 }
+
+#batchTools {margin:12px 0;gap:8px}
+#batchTools input,#report #batchTools select {margin:0;flex:1 1 120px}
+#batchTools input {flex:2 1 145px}
+#batchTable td {padding:8px 10px;font-variant-numeric:tabular-nums}
+#batchTable small {display:block;color:var(--muted);margin-top:2px;font-size:12px}
+#batchTable .case-name {white-space:normal;color:var(--teal);min-width:95px}
+#batchTable .error {font-size:13px}
+#report #compareDetails {margin-top:8px}

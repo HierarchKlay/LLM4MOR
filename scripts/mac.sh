@@ -3,10 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-usage() { echo '用法：bash scripts/mac.sh [doctor | --port 8766]'; }
+usage() { echo '用法：bash scripts/mac.sh [doctor | native | --port 8766]'; }
 case "${1:-}" in
     -h|--help) usage; exit 0 ;;
-    doctor|"") [[ $# -le 1 ]] || { usage; exit 2; } ;;
+    doctor|native|"") [[ $# -le 1 ]] || { usage; exit 2; } ;;
     --port) [[ $# == 2 && "$2" =~ ^[1-9][0-9]{0,4}$ && "$2" -le 65535 ]] || { usage; exit 2; } ;;
     *) usage; exit 2 ;;
 esac
@@ -81,6 +81,13 @@ fi
 if ! "$py" -I -c 'import highspy, numpy, sys; sys.exit(highspy.Highs().version() != "1.16.1")' 2>/dev/null; then
     "$py" -I -m pip --require-virtualenv install --only-binary=:all: highspy==1.16.1 numpy
 fi
+if [[ "${1:-}" == native ]]; then
+    shift
+    if ! "$py" -I -c 'import ortools, sys; sys.exit(ortools.__version__ != "9.15.6755")' 2>/dev/null; then
+        "$py" -I -m pip --require-virtualenv install --only-binary=:all: ortools==9.15.6755
+    fi
+    export MIPCP_CHECK_NATIVE_B=1
+fi
 
 # This check uses the exact same engines and verification path as a dashboard run.
 # No API or MIPLIB files are needed. Keep test data out of experiment history.
@@ -121,6 +128,15 @@ with tempfile.TemporaryDirectory(prefix="mipcp-check-") as tmp:
         raise SystemExit("自检失败，请参阅 docs/mac-setup.md 排查。")
     cp = report["groups"]["C"]
     print(f"{cp['minizinc_version']} / CP-SAT {cp['solver_version']}")
+    if os.environ.get("MIPCP_CHECK_NATIVE_B"):
+        other = Path(tmp) / "native"
+        check = interface().parse_args(["run", "example/mip_to_cp/choice.mps", "--no-native",
+                                        "--linear-backend", "ortools", "--seconds", "30", "--output", str(other)])
+        execute(check)
+        b = json.loads((other / "report.json").read_text(encoding="utf-8"))["groups"].get("B", {})
+        if (b.get("status"), b.get("original_objective"), b.get("verification")) != ("OPTIMAL", "5/2", "PASS"):
+            raise SystemExit("OR-Tools 原生入口自检失败。"+str(b.get("diagnostic", "")))
+        print("B · OR-Tools 原生导入 MPS 自检通过，目标值 2.5。")
     print("自检通过，未调用模型 API。")
 PY
 

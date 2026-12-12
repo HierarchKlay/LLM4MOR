@@ -58,6 +58,8 @@ def interface():
         sub.add_argument('--checkpoints', type=float, nargs='+', metavar='SECONDS',
                          help='fixed wall-time cutoffs; the full time limit is always included')
         sub.add_argument('--skip-linear', action='store_true', help='compare A/C without solving diagnostic B')
+        sub.add_argument('--linear-backend', choices=('minizinc', 'ortools'), default='minizinc',
+                         help='B only: use exact MiniZinc conversion or OR-Tools native MPS import and SAT')
         sub.add_argument('--matrix-context', default='summary', choices=('summary', 'mps', 'fzn', 'both'),
                          help='optionally supplement live structured context with bounded excerpts')
         sub.add_argument('--no-native', action='store_true', help='omit the original HiGHS baseline')
@@ -70,6 +72,10 @@ def interface():
         sub.add_argument('--base-url', default=os.environ.get('LLM_BASE_URL'))
         sub.add_argument('--llm-model', default=os.environ.get('LLM_MODEL'))
         sub.add_argument('--wire-api', choices=('chat', 'responses'), default='chat')
+        sub.add_argument('--reasoning-effort', choices=('none', 'low', 'medium', 'high', 'xhigh'),
+                         help='optional model setting, omitted by default')
+        sub.add_argument('--reasoning-summary', action='store_true',
+                         help='request a public reasoning summary from a compatible Responses endpoint')
         sub.add_argument('--llm-timeout', type=float, default=180)
         sub.add_argument('--repairs', type=int, default=1, help='maximum additional generations on failure')
         sub.add_argument('--audit-limit', type=int, default=0, help='enumerate original integer box if size <= N')
@@ -114,7 +120,8 @@ def summary(row, report):
         result['prior_generation_seconds'] = report['replay'].get('generation_seconds')
     group_fields = ('status', 'verification', 'original_objective', 'original_bound', 'kind', 'model_changed',
                     'seconds', 'input_seconds', 'read_model_seconds', 'solve_seconds', 'flatten_seconds',
-                    'generation_seconds', 'verification_seconds', 'first_solution_seconds', 'performance')
+                    'generation_seconds', 'verification_seconds', 'first_solution_seconds', 'performance',
+                    'numeric_mode', 'backend', 'solver_status')
     for group, run in report['groups'].items():
         result[group] = {key: run[key] for key in group_fields if key in run}
     for left, right in combinations(('A', 'B', 'C'), 2):
@@ -182,8 +189,14 @@ def execute(args):
         raise ValueError('--skip-linear requires group A and a live, replayed or supplied group C')
     if args.matrix_context != 'summary' and not args.live:
         raise ValueError('--matrix-context requires --live')
-    if args.matrix_context in ('fzn', 'both') and args.skip_linear:
-        raise ValueError('FlatZinc context needs diagnostic group B')
+    if args.skip_linear and args.linear_backend == 'ortools':
+        raise ValueError('--linear-backend ortools requires B')
+    if args.matrix_context in ('fzn', 'both') and (args.skip_linear or args.linear_backend != 'minizinc'):
+        raise ValueError('FlatZinc context needs the MiniZinc version of B')
+    if (args.reasoning_effort or args.reasoning_summary) and not args.live:
+        raise ValueError('Reasoning options require --live')
+    if args.reasoning_summary and (args.wire_api != 'responses' or args.reasoning_effort == 'none'):
+        raise ValueError('A reasoning summary needs Responses and an enabled reasoning mode')
     if args.models_dir and (not args.index or not args.models_dir.is_dir()):
         raise ValueError('--models-dir needs the extracted directory and an index')
     if args.models_zip and (not args.index or not args.models_zip.is_file()):
@@ -196,7 +209,8 @@ def execute(args):
         if is_openai_url(args.base_url) and not key:
             raise ValueError('OpenAI requires an API key. Set OPENAI_API_KEY or enter it in the dashboard.')
         client = LLMClient(args.base_url, key, args.llm_model, timeout=args.llm_timeout,
-                           wire_api=args.wire_api, json_mode=is_openai_url(args.base_url))
+                           wire_api=args.wire_api, json_mode=is_openai_url(args.base_url),
+                           reasoning_effort=args.reasoning_effort, reasoning_summary=args.reasoning_summary)
     references = read_references(args.solu) if args.solu else {}
     if args.command == 'run':
         name = instance_name(args.mps)

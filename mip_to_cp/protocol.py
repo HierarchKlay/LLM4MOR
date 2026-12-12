@@ -25,12 +25,16 @@ def protocol(options):
     except OSError:
         pass
     return {
-        'version': 3, 'primary_pair': 'A_C',
+        'version': 4, 'primary_pair': 'A_C',
+        'linear_backend': None if options.skip_linear else options.linear_backend,
+        'reasoning_effort': options.reasoning_effort, 'reasoning_summary': options.reasoning_summary,
         'linear_baseline': not options.skip_linear, 'max_repairs': options.repairs,
         'matrix_context': options.matrix_context,
         'clock': 'engine_input_wall',
         'clock_scope': {'A': 'native input preparation, MPS reading and HiGHS.run',
-                        'B/C': 'MiniZinc invocation including flattening and CP-SAT'},
+                        'B': ('MPS import and SAT with native OR-Tools scaling'
+                              if options.linear_backend == 'ortools' else 'MiniZinc flattening and CP-SAT'),
+                        'C': 'MiniZinc invocation including flattening and CP-SAT'},
         'seconds': options.seconds, 'workers': options.workers, 'seed': options.seed,
         'cp_search': options.cp_search, 'checkpoints': options.checkpoints,
         'relative_gap_limit': 0, 'absolute_gap_limit': 0,

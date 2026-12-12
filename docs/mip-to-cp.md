@@ -6,7 +6,7 @@
 |---|---|---|
 | A | 原始 MPS → HiGHS | 原始 MIP 基准 |
 | C | 规范数据和辅助资料 → LLM 重构 MiniZinc → CP-SAT | 主实验，与 A 配对 |
-| B | 逐行翻译为线性 MiniZinc → CP-SAT | 诊断基线，与 C 共享同一后端与搜索设置 |
+| B | 默认逐行翻译为线性 MiniZinc，也可用 OR-Tools 直接导入 MPS | 可选诊断基线，两种入口均用 CP-SAT |
 
 ## 1. 打开本地实验页面
 
@@ -40,7 +40,8 @@ mipcp web
 flowchart TD
     src["选定纯整数 MPS"] --> native["A · HiGHS"]
     src --> canonical["精确整数化并生成规范 MZN 与 DZN"]
-    canonical --> linear["B · 可选的线性 CP 基线"]
+    canonical -->|"B 默认入口"| linear["B · 线性 MiniZinc"]
+    src -->|"B 可选入口"| direct["B · OR-Tools 自动缩放"]
     canonical --> agent["LLM 分析结构并重构模型"]
     evidence["模型资料、结构摘要与行列查询"] --> agent
     agent --> cp["C · 编译 MiniZinc 并调用 CP-SAT"]
@@ -51,6 +52,7 @@ flowchart TD
     check -->|"回验通过或限时未出解"| reference["赛后核对官方参考值"]
     native --> verify["回验原 MPS"]
     linear --> verify
+    direct --> verify
     verify --> reference
     failed --> reference
     reference --> metrics["按预算统计 A/C，另列 B"]
@@ -62,9 +64,28 @@ flowchart TD
 
 参考值只参与事后评价。若配置了官方 checker，各组最终提交的解还要通过原 MPS 的整数性、行约束和目标检查。一次成功回验能确认对应赋值合法。判断模型整体的等价性还需核对论证或审计证据。
 
-### 为什么保留整数化
+<a id="linear-backend"></a>
 
-这条路径使用 MiniZinc → FlatZinc → CP-SAT。CP-SAT 的线性约束要求整数。OR-Tools 另有支持自动缩放的 MIP 转换入口，缩放会考虑数值精度和溢出限制。本实验由 `mps.py` 自动按原文件中的有理数逐行清分母、约公因数，再检查活动值范围，无需修改 MPS。例如 `0.5x + 0.25y ≤ 1.25` 等价为 `2x + y ≤ 5`。目标含常数项单独缩放，报告的 `original_objective`、`original_bound` 使用原单位。[CP-SAT 对整数约束的要求](https://developers.google.com/optimization/cp/cp_solver) · [OR-Tools 的 MIP 缩放参数](https://or-tools.github.io/docs/cpp/sat__parameters_8proto_source.html)
+### 如何选择 B 组求解入口
+
+在网页「高级设置 → B 组求解入口」二选一。两种入口都直接使用原始 MPS，无需手动处理小数。
+
+| 研究目的 | 网页选项与命令行参数 | 系数处理 |
+|---|---|---|
+| 比较线性模型和重构模型的表现 | MiniZinc · 精确整数化，`--linear-backend minizinc`（默认） | B 和 C 共用精确整数化的 DZN、MiniZinc 后端与搜索设置 |
+| 测试 OR-Tools 直接求解原始 MIP 的能力 | OR-Tools · 原生导入 MPS，`--linear-backend ortools` | ModelBuilder 读取原始 MPS，由 SAT 后端自动缩放。仅跑 A/B 时跳过规范 MZN、DZN 的生成 |
+
+原生 B 需在启动实验台的 Python 环境安装 `ortools`，已测试版本为 `9.15.6755`。Mac 可运行 `bash scripts/mac.sh native`。原生 B 不生成 FlatZinc，如需 FZN 摘录请选择默认入口。关闭 B 用 `--skip-linear`，此时不能同时指定原生 B。
+
+只测试 A 和原生 B 可运行以下命令。
+
+```bash
+mipcp run example/mip_to_cp/choice.mps --linear-backend ortools --seconds 30 --output runs/choice-native
+```
+
+**C 始终使用精确整数化**。MiniZinc → FlatZinc 路径不经过 OR-Tools 的 MIP 自动缩放。程序按原始十进制逐行清分母、约公因数，检查整数范围。例如 `0.5x + 0.25y ≤ 1.25` 等价为 `2x + y ≤ 5`。含常数项的目标单独缩放，报告的 `original_objective` 和 `original_bound` 使用原单位。
+
+**原生 B 的精度边界**。OR-Tools 会返回原单位的目标值和可用的界。其缩放和预处理受容差影响，即使最优间隙设为零，求解器的 `OPTIMAL` 也不能单独证明原始有理数模型最优。例如 `x+y=1` 且 `0.5x+y ≥ 0.5000001` 时，二元解 `(1,0)` 差了 `0.0000001`，可能被容差接受。框架按原 MPS 回验并重算目标，违反原行的解标为失败。原生 B 的界不参与 C 的修复判断。[CP-SAT 整数约束](https://developers.google.com/optimization/cp/cp_solver) · [OR-Tools 缩放参数](https://or-tools.github.io/docs/cpp/sat__parameters_8proto_source.html) · [数值回归用例](../tests/test_mipcp_native_sat.py)
 
 支持单目标、线性、可证明有限整数域的 MPS。缺失变量界时可从单变量行推导。仍然无界的变量、连续变量、特殊段（如 SOS、INDICATORS）以及超出安全算术范围的输入会标为 `UNSUPPORTED`。筛选到的纯整数算例数只表示索引范围。
 
@@ -123,13 +144,13 @@ mipcp batch ../data/miplib2017/index/MIPLIB2017_index.csv ../data/miplib2017/ins
 
 ## 4. 控制 LLM 输入与解映射
 
-默认 `--matrix-context summary` 提供变量族、约束族、稀疏行和非零目标摘要。小型 DZN 可完整展示，超过 12,000 字节时改用摘要。每次生成可追加最多四次原始行列查询，每次最多 12 条，每条可分页查看非零元。CP 求解始终读取完整的 `instance.dzn`。
+默认 `--matrix-context summary` 提供变量族、约束族、稀疏行和非零目标摘要。小型 DZN 可完整展示，超过 12,000 字节时改用摘要。每次生成可追加最多四次原始行列查询，每次最多 12 条，每条可分页查看非零元。C 求解始终读取完整的 `instance.dzn`。
 
 | 在线输入选项 | 附加文本 |
 |---|---|
 | `--matrix-context mps` | 原始 MPS 摘录 |
-| `--matrix-context fzn` | B 编译出的 FlatZinc 摘录，需要运行 B |
-| `--matrix-context both` | 同时加入两种摘录，需要运行 B |
+| `--matrix-context fzn` | B 编译出的 FlatZinc 摘录，需运行 MiniZinc 版 B |
+| `--matrix-context both` | 同时加入两种摘录，需运行 MiniZinc 版 B |
 | `--evidence formulation.lp` | 手动提供 LP 建模资料，原始 MPS 仍为验解依据 |
 | `--allow-reference-mzn` | 允许使用专家模型，标记为参考模型辅助实验 |
 
@@ -166,7 +187,36 @@ mipcp run example/mip_to_cp/choice.mps \
 
 `--audit-limit N` 仅在原整数盒的赋值总数不超过 N 时枚举并核对候选投影与目标。审计有独立时间预算，超时返回 `INCONCLUSIVE`。大规模实例可先试仓库自带的 [排课候选](../example/mip_to_cp/academictimetablesmall.json)，它把所选班次映回原始二元变量。
 
+<a id="llm-trace"></a>
+
+### 按需查看 LLM 输入与输出
+
+打开在线实验的单例详情，展开「LLM 输入与输出」。网页按需读取本地日志，过大的文件可在本机直接查看。先选「生成轮次」区分首轮和修复，再选「模型请求」查看本轮的追加查询。模型提出矩阵查询后，查询结果随下一次请求发送。可逐项展开系统提示词、实际发送的模型资料和附件摘录、修复反馈、模型回复、改写理由、解映射和候选模型。
+
+每轮的文件位于该算例目录的 `C-structured/llm/attempt-NNN/`。
+
+| 文件 | 内容 |
+|---|---|
+| `prompt.json`、`prompt-2.json` 等 | 各次请求的消息，含当次已有的查询历史 |
+| `query-1.txt` 等、`reply.txt` | 主动查询请求和模型返回的最终文本 |
+| `classification.json`、`candidate.mzn` | 通过格式检查的声明、说明和模型 |
+| `calls.json` | 各次调用的耗时、接口、模型、HTTP 尝试次数、Token 用量及可用的公开摘要 |
+
+调用耗时包含接口往返与底层重试，不含本地查询、编译和求解。缓存 Token 已计入输入，推理 Token 已计入输出，无需重复相加。缺失值表示服务未提供或日志未记录。旧实验可读已有消息，无法补回未保存的用量或摘要。仅基线和冻结复测没有新请求，复测时请打开最初的在线记录。
+
+「高级设置」中的推理强度默认由模型决定，推理摘要默认关闭。启用时选择兼容的 Responses 模型，设置支持的强度并打开「请求推理摘要」，例如命令行使用 `--live --wire-api responses --reasoning-effort medium --reasoning-summary`。显式关闭推理时不可请求摘要。接口可能不返回摘要，或拒绝不支持的参数。仅保存接口公开的[推理摘要](https://developers.openai.com/api/docs/guides/reasoning#reasoning-summaries)，无法获取完整内部思维链。实验对照时应固定这些设置。
+
+日志包含实际提交的模型和数据片段。请避免将密钥写入提示词或附件，分享实验目录、日志或截图前先检查敏感内容。
+
 ## 5. 复测与结果判读
+
+网页将目标值与界显示为小数，悬停可查看原分数，`≈` 表示近似显示。例如 `choice` 的目标是 `2.5`，报告中保留 `5/2`。这只改变显示，不影响回验或配对。
+
+批量记录优先展示 A/C 对照。需要辅助结果时勾选「显示 B 组」，展开「A / C 用时对照与分时统计」查看不同时间预算下的表现。仅跑 A/B 时直接展示这两组。
+
+算例表每页 10 例。可搜索名称、按优先级或对照结果筛选，先看「需检查」中的失败项，再按「A/C 用时比」或「含生成用时比」降序查看提速案例。点击算例名再查逐轮日志。筛选只影响表格展示，配对比例仍按该次实验已统计的算例计算。
+
+[查看 339 条模拟记录的批量页面截图](images/batch-overview.png)。截图使用 Collection 的算例名称和优先级。图中求解结果与时间均为模拟数据，仅供预览页面。
 
 已有 `runs/academic-live-01` 时，可以冻结当时的重构模型，重新运行 A/B/C 并回验。
 
@@ -181,11 +231,13 @@ mipcp run ../data/miplib2017/instances/academictimetablesmall.mps.gz \
 
 | 参数 | 默认值与计时约定 |
 |---|---|
-| `--seconds 600` | 每次求解独立计墙钟。A 包含准备与读取 MPS，B/C 包含 MiniZinc 展平与 CP-SAT 搜索。每轮修复后重新求解，计入 C 的累计成本。 |
+| `--seconds 600` | 每次求解独立计墙钟。A 包含准备与读取 MPS，默认 B 和 C 包含 MiniZinc 展平与 CP-SAT 搜索，原生 B 包含 MPS 导入与 SAT 求解。每轮修复后重新求解，计入 C 的累计成本。 |
 | `--workers 1` | 设置 HiGHS 线程和 CP-SAT worker 上限。实际 CPU 占用和峰值内存可能不同。 |
 | `--seed 0` | 两端采用同一数值，随机过程各自由求解器控制。正式实验可预先指定 0、1、2 等种子分别运行，同一实例使用相同候选。 |
-| `--cp-search free` | 允许 CP-SAT 自选搜索。用 `--cp-search default` 对照原有搜索模式。两端的相对和绝对最优间隙均设为 0，各自使用自身的数值容差。 |
+| `--cp-search free` | 仅用于 MiniZinc 入口，允许 CP-SAT 自选搜索。用 `--cp-search default` 对照后端默认搜索。两端的相对和绝对最优间隙均设为 0，各自使用自身的数值容差。 |
 | `--checkpoints 60 300 600` | 同一次运行内提取多个时间点的结果。默认仅保留不超过预算的截点，始终纳入预算终点。 |
+
+原生 B 使用的接口没有带时间戳的中间解回调。首解时间留空，只记录求解结束时的结果，日志位于 `B-native/solver.log`。
 
 ### 如何回答“多数算例是否变快”
 
