@@ -7,6 +7,8 @@ import threading
 import time
 from pathlib import Path
 
+from .solver_stats import highs_stats
+
 
 # HiGHS uses a process-wide scheduler. A queued run starts its own clock after
 # acquiring the lock, and can safely select a different number of threads.
@@ -154,6 +156,7 @@ def solve_mip(path: Path, directory: Path, *, seconds: float, workers: int, seed
             return result
 
         info = solver.getInfo()
+        result["solver_stats"] = highs_stats(info, solver)
         solution = solver.getSolution()
         feasible = (
             info.valid and solution.value_valid

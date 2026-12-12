@@ -1,0 +1,12 @@
+.dm-profile {margin:12px 0;min-width:0;font-variant-numeric:tabular-nums}
+.dm-plot svg {display:block;width:100%;height:auto;cursor:crosshair;touch-action:pan-y;user-select:none}
+.dm-plot svg:focus-visible {outline:2px solid #70c9c7;outline-offset:2px;border-radius:4px}
+.dm-footer,.dm-footer output {display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px}
+.dm-footer {justify-content:space-between;padding-top:6px}
+.dm-footer output {font-size:13px;background:#f5f8fb;padding:9px 12px;border-radius:7px}
+.dm-footer output span {font-weight:550;white-space:pre}
+.dm-footer [data-group=A] {color:#345eb2}
+.dm-footer [data-group=B] {color:#7853aa}
+.dm-footer [data-group=C] {color:#007e73}
+.dm-footer button {font-size:13px;padding:7px 11px}
+.dm-profile p {font-size:12px}

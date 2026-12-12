@@ -495,6 +495,7 @@ function groupDetail(report) {
       ${metric('A / C 路线用时比',primary.A_over_C_route_time!=null ? primary.A_over_C_route_time.toFixed(2)+'×':'—')}</div>
       <p>用时比大于 1 表示 C 更快。C 的界与最优证明针对候选模型，原解回验只检查返回的赋值。</p>`:''}
     ${report.replay?.generation_seconds!=null?`<p>冻结候选最初生成用时 ${seconds(report.replay.generation_seconds)}，本次单列。</p>`:''}
+    ${keys.length?solverPanel(state.runId,report.instance):''}
     ${tracePanel(report,state.runId)}
     ${attempts?`<details><summary>候选与修复 <small>${report.attempts.length} 轮</small></summary>${attempts}</details>`:''}
     <details><summary>求解参数与输入资料</summary><pre>${escapeHTML(JSON.stringify({protocol:report.protocol,evidence:report.evidence,
@@ -529,6 +530,7 @@ function drawAggregate(report, rows) {
   const tiers=[...new Set(rows.map(row=>row.subtier||row.tier).filter(Boolean))].sort();
   const filters = showAC ? ['C_faster','A_faster','tie','C_only_optimal','A_only_optimal','neither_optimal','excluded','unavailable'] : [];
   return `<div class="stats block">${metrics}${metric('需检查',reviewCount)}</div>
+    ${analysisPanel(state.runId,rows)}
     ${proportions || cuts.length ? `<details id="compareDetails"><summary>${proportions?'A / C 用时对照与分时统计':'分时统计'}</summary>
       ${proportions}
       ${cuts.length?`<div class="row apart block"><h3>预算内表现</h3><select id="cut" aria-label="选择统计时间点">
@@ -653,6 +655,7 @@ function drawReport(job) {
   const lastCut = $('cut')?.value;
   const saved={};
   if ($('batchTools') && $('report').dataset.runId===job.id) {
+    saved.analysis=$('performanceAnalysis');
     for (const el of $('batchTools').children) saved[el.id]=el.value;
     saved.page=Number($('batchPage').dataset.page);
     saved.includeB=$('includeB')?.checked;
@@ -675,6 +678,7 @@ function drawReport(job) {
     ${!report?`<div class="empty">${running?'正在求解，完成首例后显示统计。':'还没有生成结果。'}</div>`:
       report.cases?drawAggregate(report,rows):`<div class="block">${groupDetail(report)}</div>`}`;
   if (report?.cases) initBatch(rows,saved);
+  if ($('performanceAnalysis')) initAnalysis(saved.analysis);
   if (saved.details && $('compareDetails')) $('compareDetails').open=true;
   if ($('cut')) {
     if (lastCut && Number(lastCut)<$('cut').options.length) $('cut').value=lastCut;

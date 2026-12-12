@@ -121,7 +121,8 @@ def summary(row, report):
     group_fields = ('status', 'verification', 'original_objective', 'original_bound', 'kind', 'model_changed',
                     'seconds', 'input_seconds', 'read_model_seconds', 'solve_seconds', 'flatten_seconds',
                     'generation_seconds', 'verification_seconds', 'first_solution_seconds', 'performance',
-                    'numeric_mode', 'backend', 'solver_status')
+                    'numeric_mode', 'backend', 'solver_status', 'solver_stats', 'attempt',
+                    'version', 'solver_version')
     for group, run in report['groups'].items():
         result[group] = {key: run[key] for key in group_fields if key in run}
     for left, right in combinations(('A', 'B', 'C'), 2):

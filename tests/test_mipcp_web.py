@@ -91,6 +91,63 @@ class DashboardTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'ortools'):
                 self.app._command(params, self.app.runs / 'new')
 
+    def test_analysis_and_lazy_diagnostics_are_read_only(self):
+        root = self.app.runs / 'review'
+        directory = root / 'choice'
+        trial = directory / 'C-structured/run-002'
+        trial.mkdir(parents=True)
+        log = [json.dumps({'type':'comment', 'comment':text}) for text in
+               ('CpSolverResponse summary:', 'branches: 12', 'conflicts: 3')]
+        (trial / 'solver.jsonl').write_text('\n'.join(log))
+        timing = dict(limit_seconds=60, checkpoints=[
+            dict(seconds=60, proof_status='OPTIMAL', incumbent_status='verified')])
+        group = dict(status='OPTIMAL', verification='PASS', original_objective='5/2', performance=timing)
+        a = dict(group, seconds=4, solver_stats=dict(mip_node_count=7, token=4))
+        c = dict(group, seconds=2, kind='optimality_only')
+        case = dict(instance='choice', groups={'A':a, 'C':dict(c, attempt=2, directory='/ignore')})
+        (directory / 'report.json').write_text(json.dumps(case))
+        row = dict(instance='choice', tier='P1', subtier='P1b', A=a, C=c,
+                   candidate_generation_seconds=2, primary_comparison=dict(candidate_route_seconds=5))
+        batch = json.dumps(dict(cases=[row, dict(instance='missing', tier='P4', status='MISSING_INPUT')]))
+        (root / 'batch.json').write_text(batch)
+        server = make_server(0, self.repo)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval':.01}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+
+        def fetch(path):
+            base = f'http://127.0.0.1:{server.server_port}/api/runs/review/'
+            with urlopen(base + path, timeout=4) as response:
+                return json.load(response)
+
+        with patch('mip_to_cp.web.solver_stats', side_effect=AssertionError('logs read eagerly')):
+            result = fetch('analysis')
+            self.assertEqual(result['total'], 2)
+            self.assertAlmostEqual(result['paired_ratio'], 2)
+            self.assertAlmostEqual(fetch('analysis?pair=AC&clock=route&shift=10')['paired_ratio'], .8)
+        stats = fetch('stats?pair=AC&tier=P1b&kind=optimality_only')
+        self.assertEqual(len(stats['rows']), 1)
+        groups = stats['rows'][0]['groups']
+        self.assertEqual(groups['A'], dict(mip_node_count=7, seconds=4))
+        self.assertEqual(groups['C']['branches'], 12)
+        self.assertEqual(groups['C']['candidate_route_seconds'], 5)
+        self.assertEqual(fetch('cases/choice/stats')['rows'][0]['groups']['C']['conflicts'], 3)
+        for path in ('analysis?pair=AB', 'analysis?shift=0', 'stats?unknown=1'):
+            with self.assertRaises(HTTPError) as exc:
+                fetch(path)
+            self.assertEqual(exc.exception.code, 400)
+        self.assertEqual((root / 'batch.json').read_text(), batch)
+
+    def test_diagnostics_reject_case_symlinks(self):
+        root = self.app.runs / 'external'
+        root.mkdir()
+        (root / 'link').symlink_to(self.work, target_is_directory=True)
+        (root / 'batch.json').write_text(json.dumps({'cases':[dict(instance='link', A={}, C={})]}))
+        with self.assertRaises(ValueError):
+            self.app.analysis('external', {}, diagnostics=True)
+
     def test_server_never_returns_key_or_reuses_it_on_another_endpoint(self):
         params = dict(mode='live', names=['choice'], cp_search='default', seconds=20, seed=5,
                       checkpoints=[2, 10], skip_linear=True, matrix_context='mps')

@@ -13,6 +13,8 @@ Run `python3 -m mip_to_cp web` (or `mipcp web` with the offline launcher) and op
 
 On macOS, run `bash scripts/mac.sh` from the extracted project. The built-in `choice` demo works without MIPLIB. The dashboard includes an OpenAI Responses preset and a searchable **经验库** for post-run review. The experiment never retrieves these notes when generating or repairing a model. [MacBook 试跑指南](docs/mac-setup.md) · [经验归档与实验隔离](docs/mip-to-cp.md#lessons)
 
+Open **性能分析** in a batch report to compare shifted geometric means and Dolan–Moré performance profiles. **求解器统计** in an individual case shows the underlying HiGHS and CP-SAT counters. [统计口径与导出](docs/benchmark-analysis.md) · [模拟数据预览](docs/images/performance-analysis.png)
+
 ## 1. Core capabilities
 
 - **Automated reformulation:** Applies general-purpose or problem-specific presolve, cutting-plane techniques through an LLM.

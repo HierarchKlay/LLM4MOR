@@ -158,7 +158,11 @@ def solve_native_sat(path: Path, directory: Path, *, seconds: float, workers: in
             if process.returncode:
                 raise RuntimeError(f'OR-Tools SAT process exited with {process.returncode}; see solver.stderr')
             with target.open(encoding='utf-8') as stream:
-                return json.load(stream)
+                answer = json.load(stream)
+            # The isolated worker runs this file as a script, without a package context.
+            from .solver_stats import solver_stats
+            answer['solver_stats'] = solver_stats(answer, directory)
+            return answer
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         result['diagnostic'] = str(exc)
         return result

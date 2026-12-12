@@ -1,0 +1,29 @@
+#performanceAnalysis {margin-top:12px;font-variant-numeric:tabular-nums}
+#performanceAnalysis>summary {color:var(--teal);font-weight:600}
+#performanceAnalysis small {color:var(--muted);font-size:12px;font-weight:400}
+#report #performanceAnalysis+.block,#report #performanceAnalysis+#compareDetails {margin-top:0}
+.bench-options {padding:14px;background:var(--soft);border-radius:9px;display:grid;
+  grid-template-columns:0.9fr 1.45fr 1.15fr 1.2fr 1fr;gap:10px}
+.bench-options label {font-size:12px;color:var(--muted);margin:0}
+#report .bench-options select,#report .bench-options input[type=number] {max-width:none;width:100%;
+  margin:6px 0 0;font-size:13px;min-width:0}
+.bench-heading {margin:22px 0 9px}
+.bench-heading h3 {font-size:15px}
+.bench-heading small {margin-left:5px}
+.bench-heading span {font-size:12px;color:var(--muted)}
+.bench-heading button {padding:6px 10px;font-size:12px}
+.bench-sgm td,.bench-sgm th,.bench-method td,.bench-method th {text-align:right;padding:9px 12px}
+.bench-sgm td:first-child,.bench-sgm th:first-child,.bench-method td:first-child,.bench-method th:first-child {text-align:left}
+.bench-sgm td:last-child {font-weight:650}
+.bench-result>p,.bench-method p {font-size:12px;line-height:1.75;margin:8px 0}
+.bench-result .bench-warning {padding:9px 12px;border-radius:6px;background:#fff7e7;color:#854e01}
+.bench-result:empty {display:none}
+.bench-method,.diagnostic-panel {margin:0}
+@media(max-width:1080px) {
+  .bench-options {grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media(max-width:620px) {
+  .bench-options {grid-template-columns:repeat(2,minmax(0,1fr));padding:10px}
+  #performanceAnalysis>summary {flex-wrap:wrap;gap:6px}
+  #performanceAnalysis>summary small {font-size:11px}
+}

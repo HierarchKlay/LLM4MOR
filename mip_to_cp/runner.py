@@ -12,6 +12,8 @@ import signal
 import subprocess
 import time
 
+from .solver_stats import CPStats
+
 
 _CP_SAT_IDS = ('cp-sat', 'com.google.or-tools', 'org.google.or-tools',
                'com.google.ortools', 'org.google.ortools', 'com.google.ortools.sat')
@@ -48,6 +50,8 @@ def _driver_version(binary, timeout):
 
 def _read_events(path, result, timed_out, file_observations=()):
     """MiniZinc timestamps include flattening. Never substitute the backend search clock."""
+    counters = CPStats()
+    result['solver_stats'] = counters.values
     last_status = None
     errors = []
     progress = result['progress']
@@ -68,6 +72,7 @@ def _read_events(path, result, timed_out, file_observations=()):
                     break
                 raise
             kind = event['type']
+            counters.event(event)
             milliseconds = event.get('time')
             timestamp = milliseconds / 1000 if type(milliseconds) is int and milliseconds >= 0 else None
             if timestamp is not None:

@@ -5,6 +5,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.util import find_spec
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -17,16 +18,20 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from zipfile import BadZipFile
 
 from llm_client import api_key_for, is_openai_url
+from .benchmark import PAIRS, compare_batch, select_cases
 from .catalog import SUBTIERS, catalog_rows, select_rows
 from .experiment import save_json
+from .solver_stats import solver_stats
 from .trace import read_trace
 
 
 _ASSETS = Path(__file__).with_name('web_assets')
 _OPENAI = 'https://api.openai.com/v1'
 _DEMO = Path('example/mip_to_cp')
-_CONTENT_TYPES = {'index.html': 'text/html', 'app.js': 'text/javascript', 'style.css': 'text/css',
-                  'trace.js': 'text/javascript', 'trace.css': 'text/css'}
+_CONTENT_TYPES = {'index.html': 'text/html', 'app.js': 'text/javascript', 'style.css': 'text/css'}
+for _asset in ('trace', 'profile', 'diagnostics', 'analysis'):
+    _CONTENT_TYPES[_asset + '.js'] = 'text/javascript'
+    _CONTENT_TYPES[_asset + '.css'] = 'text/css'
 _DEFAULTS = {
     'index': '../data/miplib2017/index/MIPLIB2017_index.csv',
     'instances': '../data/miplib2017/instances',
@@ -64,6 +69,42 @@ def _json(path):
     if not isinstance(value, dict):
         raise ValueError('运行记录格式不正确')
     return value
+
+
+def _solver_measures(directory, row, keys):
+    """Only expose numerical diagnostics. Never follow a path supplied by a report."""
+    groups = {}
+    for key in keys:
+        run = row.get(key)
+        if not run:
+            continue
+        folder = None
+        if key == 'B':
+            folder = directory / ('B-native' if run.get('numeric_mode') == 'ortools_mip_scaling' else 'B-linear')
+        elif key == 'C' and 'solver_stats' not in run:
+            # Older batch summaries omit the final attempt number. Do not assume it was 1.
+            attempt = run.get('attempt')
+            if attempt is None and (directory / 'report.json').is_file():
+                try:
+                    report = _json(directory / 'report.json')
+                    if report.get('instance') == row['instance']:
+                        attempt = report.get('groups', {}).get('C', {}).get('attempt')
+                except (OSError, ValueError):
+                    pass
+            if type(attempt) is int and 1 <= attempt <= 99999999:
+                folder = directory / 'C-structured' / f'run-{attempt:03d}'
+        values = solver_stats(run, folder)
+        timing = {k: run.get(k) for k in ('seconds', 'input_seconds', 'read_model_seconds',
+                                          'first_solution_seconds', 'solve_seconds', 'verification_seconds',
+                                          'flatten_seconds')}
+        if key == 'C':
+            timing['candidate_generation_seconds'] = row.get('candidate_generation_seconds')
+            timing['candidate_route_seconds'] = row.get('primary_comparison', {}).get('candidate_route_seconds')
+        for name, value in timing.items():
+            if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+                values[name] = value
+        groups[key] = values
+    return dict(instance=row['instance'], tier=row.get('subtier') or row.get('tier'), groups=groups)
 
 
 def _stop_tree(process):
@@ -467,6 +508,36 @@ class Dashboard:
             raise ValueError('禁止从外部链接读取实验结果')
         return _json(directory / 'report.json')
 
+    def analysis(self, run_id, params, *, diagnostics=False):
+        root = self._run_path(run_id)
+        batch = _json(root / 'batch.json')
+        rows = batch['cases']
+        allowed = {'pair', 'tier', 'kind'} if diagnostics else {'pair', 'tier', 'kind', 'clock', 'shift'}
+        if set(params) - allowed:
+            raise ValueError('无效的分析参数')
+        pair = params.get('pair', 'AC')
+        if pair not in PAIRS or any(not any(k in r for r in rows) for k in pair):
+            raise ValueError('本次实验没有所选的两组记录')
+        if not diagnostics:
+            return compare_batch(rows, **params)
+        records = []
+        for row in select_cases(rows, pair, params.get('tier', ''), params.get('kind', '')):
+            directory = root / _component(row['instance'])
+            if directory.is_symlink():
+                raise ValueError('禁止从外部链接读取实验结果')
+            records.append(_solver_measures(directory, row, pair))
+        return {'keys': list(pair), 'rows': records}
+
+    def case_stats(self, run_id, name):
+        root = self._run_path(run_id)
+        report = self.case(run_id, name)
+        if report.get('instance') != name:
+            raise ValueError('实验记录与算例名不符')
+        directory = root if (root / 'report.json').is_file() else root / _component(name)
+        groups = report.get('groups', {})
+        keys = [k for k in 'ACB' if k in groups]
+        return {'keys': keys, 'rows': [_solver_measures(directory, {**report, **groups}, keys)]}
+
     def lessons(self):
         """Read completed cards only on an explicit request from the review tab."""
         cards = []
@@ -532,8 +603,13 @@ class _Handler(BaseHTTPRequestHandler):
         elif len(parts) == 4 and parts[1:3] == ['api', 'runs']:
             compact = parse_qs(request.query).get('view') == ['summary']
             return self._send(200, app.detail(parts[3], compact=compact))
+        elif len(parts) == 5 and parts[1:3] == ['api', 'runs'] and parts[4] in ('analysis', 'stats'):
+            params = {k: v[0] for k, v in parse_qs(request.query, keep_blank_values=True).items()}
+            return self._send(200, app.analysis(parts[3], params, diagnostics=parts[4] == 'stats'))
         elif len(parts) == 6 and parts[1:3] == ['api', 'runs'] and parts[4] == 'cases':
             return self._send(200, app.case(parts[3], parts[5]))
+        elif len(parts) == 7 and parts[1:3] == ['api', 'runs'] and parts[4] == 'cases' and parts[6] == 'stats':
+            return self._send(200, app.case_stats(parts[3], parts[5]))
         elif len(parts) == 7 and parts[1:3] == ['api', 'runs'] and parts[4] == 'cases' and parts[6] == 'trace':
             root = app._run_path(parts[3])
             name = _component(parts[5])

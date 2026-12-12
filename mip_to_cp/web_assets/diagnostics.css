@@ -1,0 +1,18 @@
+.diag-content {min-width:0;overflow-wrap:anywhere}
+.diag-toolbar {display:flex;align-items:center;gap:12px;margin-bottom:14px}
+.diag-toolbar p {margin:0;flex:1}
+.diag-content h4 {font-size:13px;margin:0 0 8px}
+.diag-content p {font-size:12px;line-height:1.7}
+.diag-content td,.diag-content th {padding:8px 10px;text-align:right}
+.diag-content td:first-child,.diag-content th:first-child {text-align:left}
+.diag-content td:first-child {color:#43566d}
+.diagnostic-panel .diag-content td:nth-child(4) {font-weight:600}
+.diag-content details {margin-top:8px;background:var(--soft);border:0;border-radius:8px}
+.diag-content details[open] {padding-bottom:0}
+.diag-content details summary {padding:11px 12px;color:var(--teal)}
+.diag-content details .scroll {background:white}
+@media (max-width:570px) {
+  .diag-toolbar {align-items:flex-start;flex-direction:column;gap:8px}
+  .diag-content td,.diag-content th {padding:7px 6px;font-size:12px}
+  .diag-content td:first-child {white-space:normal;min-width:80px}
+}
