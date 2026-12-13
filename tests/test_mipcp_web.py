@@ -38,6 +38,18 @@ class DashboardTests(unittest.TestCase):
                 writer.writerow([name, 1, 0, 0, 0, 0, 0, 3, 0, 0, 1])
         self.app = Dashboard(self.repo)
 
+    def test_models_zip_fallback_in_config_and_live_command(self):
+        models = self.instances.parent / 'models'
+        models.mkdir()
+        archive = models.with_suffix('.zip')
+        archive.touch()
+        self.assertEqual(self.app.config()['models'], '../data/miplib2017/models.zip')
+        args = dict(mode='live', names=['choice'], base_url='http://localhost:8000/v1', llm_model='stub')
+        cmd, _, _ = self.app._command(args, self.app.runs / 'new')
+        self.assertEqual(cmd[cmd.index('--models-zip') + 1], str(archive))
+        (models / 'example.mod').touch()
+        self.assertEqual(self.app.config()['models'], '../data/miplib2017/models')
+
     def test_catalog_and_scoped_paths(self):
         self.assertTrue(self.app.config()['exists']['index'])
         rows = self.app.catalog({})['rows']

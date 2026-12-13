@@ -21,6 +21,7 @@ from llm_client import api_key_for, is_openai_url
 from .benchmark import PAIRS, compare_batch, select_cases
 from .catalog import SUBTIERS, TOY_INDEX, catalog_rows, select_rows
 from .experiment import save_json
+from .prepare import preferred_models
 from .solver_stats import solver_stats
 from .trace import read_trace
 
@@ -159,19 +160,27 @@ class Dashboard:
         self.lock = threading.Lock()
         self.job = None
 
+    def _default(self, key):
+        if key != 'models':
+            return _DEFAULTS[key]
+        data = Path(_DEFAULTS[key]).parent
+        return str(data / preferred_models(self.repository / data).name)
+
     def config(self):
-        exists = {key: (self.repository / value).exists() for key, value in _DEFAULTS.items()}
+        defaults = {key: self._default(key) for key in _DEFAULTS}
+        exists = {key: (self.repository / value).exists() for key, value in defaults.items()}
         base = os.environ.get('LLM_BASE_URL', '')
         try:
             base = _endpoint(base)
         except ValueError:
             base = ''
-        return {**_DEFAULTS, 'exists': exists, 'tiers': SUBTIERS, 'base_url': base,
+        return {**defaults, 'exists': exists, 'tiers': SUBTIERS, 'base_url': base,
                 'native_sat': find_spec('ortools') is not None,
                 'llm_model': os.environ.get('LLM_MODEL', ''),
                 'demo': (self.repository / _DEMO / 'choice.mps').is_file(),
                 'toy': (self.repository / TOY_INDEX).is_file() and
-                       (self.runs / 'Mac-demo-12/batch.json').is_file(),
+                       any((self.runs / name / 'batch.json').is_file()
+                           for name in ('Mac-demo-12', 'Ubuntu-demo-12')),
                 'openai': {'base_url': _OPENAI, 'model': 'gpt-5.4-mini', 'wire_api': 'responses',
                            'has_api_key': bool(api_key_for(_OPENAI))},
                 'has_api_key': bool(base and api_key_for(base))}
@@ -184,7 +193,7 @@ class Dashboard:
         return folder
 
     def _path(self, params, key, *, allow_missing=False):
-        raw = _string(params, key, _DEFAULTS[key])
+        raw = _string(params, key, self._default(key))
         if not raw:
             raise ValueError(f'请在数据设置中填写 {key} 路径')
         path = (self.repository / raw).resolve()
@@ -293,7 +302,7 @@ class Dashboard:
         for key in (() if demo or params.get('scope') == 'toy' else ('models', 'solu')):
             if key == 'models' and mode != 'live':
                 continue
-            if not params.get(key, (self.repository / _DEFAULTS[key]).exists()):
+            if not params.get(key, (self.repository / self._default(key)).exists()):
                 continue
             path = self._path(params, key)
             if key == 'solu':

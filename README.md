@@ -13,6 +13,8 @@ Run `python3 -m mip_to_cp web` (or `mipcp web` with the offline launcher) and op
 
 On macOS, clone the `feat/mip-to-cp-minizinc` branch and run `bash scripts/mac.sh` from the repository. Use `bash scripts/mac.sh demo` to also run a 12-case synthetic batch with a fixed CP model before opening the dashboard. Both startup modes work without MIPLIB or an API key. The dashboard includes an OpenAI Responses preset and a searchable **经验库** for post-run review. The experiment never retrieves these notes when generating or repairing a model. [MacBook 试跑指南](docs/mac-setup.md) · [经验归档与实验隔离](docs/mip-to-cp.md#lessons)
 
+On Ubuntu 26.04 x86_64, copy the full USB installer to your home directory and run `python3 ~/mipcp-ubuntu.pyz`. For later launches use `bash ~/Work/LLM4MOR/scripts/ubuntu.sh`. A Mac checkout can produce a small code update with `python3 scripts/build_usb.py`. [Ubuntu 离线部署与更新](docs/ubuntu-setup.md)
+
 Open **性能分析** in a batch report to compare shifted geometric means and Dolan–Moré performance profiles. **求解器统计** in an individual case shows the underlying HiGHS and CP-SAT counters. [统计口径与导出](docs/benchmark-analysis.md) · [模拟数据预览](docs/images/performance-analysis.png)
 
 ## 1. Core capabilities

@@ -10,15 +10,13 @@
 
 ## 1. 打开本地实验页面
 
-个人 MacBook 可先用 [Mac 试跑指南](mac-setup.md) 和内置示例测试，无需准备完整数据集。按 Ubuntu 办公机的目录布局，在终端执行以下命令。
+个人 MacBook 可先用 [Mac 试跑指南](mac-setup.md) 和内置示例测试，无需准备完整数据集。Ubuntu 办公机首次使用可按[离线部署指南](ubuntu-setup.md)安装。日常启动只需一行。
 
 ```bash
-cd ~/Work/LLM4MOR-feat-mip-to-cp-minizinc
-alias mipcp='../tools/mipcp-deps-py314-amd64/mipcp'
-mipcp web
+bash ~/Work/LLM4MOR/scripts/ubuntu.sh
 ```
 
-保持终端运行，浏览器打开 [http://127.0.0.1:8765/](http://127.0.0.1:8765/)。端口被占用时可改用 `mipcp web --port 8766`，并把网址中的端口改成 8766。
+保持终端运行，浏览器打开 [http://127.0.0.1:8765/](http://127.0.0.1:8765/)。端口被占用时可在启动命令末尾加 `--port 8766`，并把网址中的端口改成 8766。后文命令行示例中的 `mipcp` 在新版离线包中可直接换成 `bash ~/Work/LLM4MOR/scripts/ubuntu.sh`，参数中的相对路径按程序目录解析。
 
 1. **新建实验**。核对索引和实例目录，选 Benchmark 或 Collection。可按优先级缩小范围，再勾选任意多个算例。
 2. **设置实验**。首次测试可选 `academictimetablesmall`，配置内部模型服务并运行 LLM 重构。已有历史候选时可以复用模型。默认每组 600 秒、一个 worker、种子 0。只关心 A/C 时可跳过 B 的求解。
@@ -29,7 +27,7 @@ mipcp web
 |---|---|
 | 算例索引 | `../data/miplib2017/index/MIPLIB2017_index.csv` |
 | 原始模型 | `../data/miplib2017/instances/` 下的 `.mps` 或 `.mps.gz`，可含子目录 |
-| 附加资料 | `../data/miplib2017/models/`，保留官方包内的相对路径 |
+| 附加资料 | `../data/miplib2017/models/`，保留官方包内的相对路径。如果目录缺失或为空，网页自动使用同级 `models.zip` |
 | 可选的赛后参考值 | `../data/miplib2017/index/official/miplib2017-v38.solu` |
 
 离线包可用 `mipcp doctor` 自检。通用安装需要 Python 3.10+、`highspy` 和带 OR-Tools CP-SAT 后端的 MiniZinc，此时将下文的 `mipcp` 换为 `python3 -m mip_to_cp`。测试版本为 MiniZinc 2.11.0、OR-Tools 9.15、HiGHS 1.16.1。可通过 `MIPLIB_SOLCHECKER` 或 `--checker` 配置官方验解程序，离线包已包含该配置。[MIPLIB 官方工具](https://miplib.zib.de/download.html)
@@ -75,7 +73,7 @@ flowchart TD
 | 比较线性模型和重构模型的表现 | MiniZinc · 精确整数化，`--linear-backend minizinc`（默认） | B 和 C 共用精确整数化的 DZN、MiniZinc 后端与搜索设置 |
 | 测试 OR-Tools 直接求解原始 MIP 的能力 | OR-Tools · 原生导入 MPS，`--linear-backend ortools` | ModelBuilder 读取原始 MPS，由 SAT 后端自动缩放。仅跑 A/B 时跳过规范 MZN、DZN 的生成 |
 
-原生 B 需在启动实验台的 Python 环境安装 `ortools`，已测试版本为 `9.15.6755`。Mac 可运行 `bash scripts/mac.sh native`。原生 B 不生成 FlatZinc，如需 FZN 摘录请选择默认入口。关闭 B 用 `--skip-linear`，此时不能同时指定原生 B。
+原生 B 依赖 Python 包 `ortools`，已测试版本为 `9.15.6755`。新版 Ubuntu 完整离线包已内置，Mac 可运行 `bash scripts/mac.sh native`。原生 B 不生成 FlatZinc，如需 FZN 摘录请选择默认入口。关闭 B 用 `--skip-linear`，此时不能同时指定原生 B。
 
 只测试 A 和原生 B 可运行以下命令。
 

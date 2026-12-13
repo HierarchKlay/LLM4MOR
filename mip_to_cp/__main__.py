@@ -16,6 +16,7 @@ from .attachments import archive_evidence, extracted_evidence
 from .catalog import TOY_INDEX, catalog_rows, load_evidence, select_rows
 from .experiment import experiment, fresh_directory, save_json
 from .performance import summarize_performance, summarize_primary
+from .prepare import instance_name, prepare
 from .reference import read_references
 
 
@@ -24,6 +25,8 @@ def interface():
     commands = parser.add_subparsers(dest='command', required=True)
     web = commands.add_parser('web', help='serve the local experiment dashboard')
     web.add_argument('--port', type=int, default=8765)
+    data = commands.add_parser('prepare', help='check local MIPLIB data and unpack pure-integer MPS files offline')
+    data.add_argument('data', type=Path, nargs='?', default=Path('../data/miplib2017'))
     catalog = commands.add_parser('catalog', help='list pure-integer cases in input-priority order (JSONL)')
     catalog.add_argument('index', type=Path)
     run = commands.add_parser('run', help='run A/B and optionally C on one MPS')
@@ -80,14 +83,6 @@ def interface():
         sub.add_argument('--repairs', type=int, default=1, help='maximum additional generations on failure')
         sub.add_argument('--audit-limit', type=int, default=0, help='enumerate original integer box if size <= N')
     return parser
-
-
-def instance_name(path):
-    name = path.name
-    for suffix in ('.gz', '.mps'):
-        if name.lower().endswith(suffix):
-            name = name[:-len(suffix)]
-    return name
 
 
 def inputs(row, files, args):
@@ -158,6 +153,8 @@ def write_batch(output, results, scope, checkpoints=None):
 
 
 def execute(args):
+    if args.command == 'prepare':
+        return prepare(args.data)
     if args.command == 'web':
         if not 1 <= args.port <= 65535:
             raise ValueError('--port must be between 1 and 65535')

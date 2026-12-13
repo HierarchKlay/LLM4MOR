@@ -2,3 +2,5 @@ __pycache__/
 backends/__pycache__/
 /runs/
 /.venv-mac/
+/mipcp-ubuntu.pyz
+/mipcp-update.pyz
