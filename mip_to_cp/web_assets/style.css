@@ -127,6 +127,25 @@ details[open]>summary:after {transform:rotate(225deg);margin-top:3px}
 summary [data-icon] {color:var(--muted)}
 details label,dialog label {margin:10px 0}
 #connectionState {font-size:12px}
+#endpointHint,.connection-test p,#copyStatus {font-size:12px;margin:0;overflow-wrap:anywhere}
+#endpointHint {margin-top:-4px}
+.connection-test {margin-top:14px;gap:12px}
+#testConnection {flex-shrink:0;color:var(--dark);border-color:#9ccec9}
+#connectionResult {margin-top:14px;padding:13px;border-radius:9px;background:var(--soft);overflow-wrap:anywhere}
+#connectionResult[data-status=ok] {background:var(--mint)}
+#connectionResult[data-status=ok] strong {color:var(--dark)}
+#connectionResult[data-status=warning] {background:#fff6e9}
+#connectionResult[data-status=warning] strong {color:var(--amber)}
+#connectionResult[data-status=error] {background:#fff2f0}
+#connectionResult[data-status=error] strong {color:var(--error)}
+#connectionResult p {color:#47576e;margin-top:5px}
+#connectionResult details {margin-top:10px;padding-bottom:0;border-color:#17283e1c}
+#connectionResult summary {font-size:12px;padding:9px 0}
+#diagnosisFields {display:grid;grid-template-columns:1fr 2fr;gap:6px 10px;margin:0 0 10px;font-size:12px}
+#diagnosisFields dt {color:#51647b}
+#diagnosisFields dd {margin:0;white-space:pre-wrap}
+#connectionResult .row {flex-wrap:wrap}
+#manualDiagnosis {width:100%;margin-top:8px;padding:8px;border:1px solid var(--line);border-radius:6px;font-size:12px;resize:vertical}
 #replayBlock {margin-bottom:15px;font-size:12px}
 .launch {border-top:1px solid var(--line);padding-top:18px;font-size:13px}
 #selected {font-weight:600}

@@ -221,7 +221,7 @@ class LLMClient:
                 record["reasoning_summary"] = _public_summary(data, self.api_key)
         return data
 
-    def _post_once(self, url, payload):
+    def _request(self, url, payload):
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
@@ -234,6 +234,10 @@ class LLMClient:
             # urllib copies ordinary headers into redirect requests, including
             # requests to another host. Keep credentials on the original URL.
             req.add_unredirected_header("Authorization", f"Bearer {self.api_key}")
+        return req
+
+    def _post_once(self, url, payload):
+        req = self._request(url, payload)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))

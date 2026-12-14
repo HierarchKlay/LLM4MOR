@@ -301,18 +301,107 @@ function updateMode() {
   $('reasonHint').textContent=allowSummary ? '仅记录接口公开的摘要。可用性取决于模型和推理强度。' :
     '请求摘要需使用支持推理的 Responses 模型。';
   $('formError').textContent = '';
-  const connected = $('baseUrl').value.trim() && $('model').value.trim();
-  $('connectionState').textContent = connected ? '已填写' : '待设置';
+  updateConnectionState();
+  $('endpointHint').textContent = '接口地址末尾会自动追加 ' +
+    ($('wire').value==='responses' ? '/responses' : '/chat/completions');
   const base = $('baseUrl').value.trim().replace(/\/+$/, '');
   const official = base===state.config?.openai?.base_url;
   $('externalNotice').hidden = !official;
   const saved = official ? state.config.openai.has_api_key : base && base===state.config?.base_url && state.config.has_api_key;
   $('keyLabel').textContent = official && !saved ? 'OpenAI API Key（必填）' : 'API Key（可选）';
   $('key').required = Boolean(official && !saved && live);
-  $('key').placeholder = saved ? '已配置对应接口密钥' : '仅用于本次实验';
+  $('key').placeholder = saved ? '已配置对应接口密钥' : '用于测试和本次实验';
   counts();
 }
+
+// Share only the model connection fields. A test never needs experiment data.
+function connectionParams() {
+  return {
+    base_url:$('baseUrl').value.trim(), llm_model:$('model').value.trim(),
+    llm_timeout:Number($('llmTimeout').value), api_key:$('key').value, wire_api:$('wire').value,
+    reasoning_effort:$('effort').value, reasoning_summary:!$('askSummary').disabled && $('askSummary').checked
+  };
+}
+let diagnosisVersion=0;
+function updateConnectionState() {
+  const labels={ok:'测试通过',warning:'需检查',error:'测试失败'};
+  const filled=$('baseUrl').value.trim() && $('model').value.trim();
+  $('connectionState').textContent=labels[$('connectionResult').dataset.status] || (filled?'已填写':'待设置');
+}
+function clearDiagnosis() {
+  ++diagnosisVersion;
+  $('connectionResult').hidden=true;
+  delete $('connectionResult').dataset.status;
+  $('diagnosisDetails').open=false;
+  $('manualDiagnosis').hidden=true;
+  $('manualDiagnosis').value='';
+  $('copyStatus').textContent='';
+  $('testConnection').disabled=false;
+  $('testConnection').textContent='测试连接';
+  updateConnectionState();
+}
+function showDiagnosis({status,title,hint,details=[],report=''}) {
+  const fields=$('diagnosisFields');
+  fields.replaceChildren();
+  for (const {label,value} of details) {
+    const term=document.createElement('dt'), description=document.createElement('dd');
+    term.textContent=label;
+    description.textContent=value;
+    fields.append(term,description);
+  }
+  $('diagnosisTitle').textContent=title;
+  $('diagnosisHint').textContent=hint;
+  $('diagnosisDetails').hidden=!fields.childElementCount;
+  $('copyDiagnosis').hidden=!report;
+  $('manualDiagnosis').value=report;
+  $('connectionResult').dataset.status=status;
+  $('connectionResult').hidden=false;
+  updateConnectionState();
+}
+for (const key of ['baseUrl','model','wire','key','llmTimeout','effort','askSummary']) {
+  $(key).addEventListener('input',clearDiagnosis);
+}
+$('testConnection').onclick=async()=>{
+  const button=$('testConnection');
+  if (button.disabled || state.mode!=='live') return;
+  clearDiagnosis();
+  const version=diagnosisVersion;
+  button.disabled=true;
+  button.textContent='测试中…';
+  $('connectionState').textContent='测试中…';
+  try {
+    const result=await api('connection-test',connectionParams());
+    if (version===diagnosisVersion) showDiagnosis(result);
+  } catch (error) {
+    if (version===diagnosisVersion) showDiagnosis({
+      status:'error', title:'无法获取测试结果', hint:error.message || '请检查本机实验台服务是否仍在运行。'
+    });
+  } finally {
+    if (version===diagnosisVersion) {
+      button.disabled=false;
+      button.textContent='测试连接';
+    }
+  }
+};
+$('copyDiagnosis').onclick=async()=>{
+  const text=$('manualDiagnosis');
+  const version=diagnosisVersion;
+  try {
+    await navigator.clipboard.writeText(text.value);
+    if (version===diagnosisVersion) {
+      text.hidden=true;
+      $('copyStatus').textContent='已复制，请核对后分享。';
+    }
+  } catch {
+    if (version!==diagnosisVersion) return;
+    $('copyStatus').textContent='请手动复制下方文本。';
+    text.hidden=false;
+    text.focus();
+    text.select();
+  }
+};
 async function chooseMode(mode, replayId) {
+  if (mode!==state.mode) clearDiagnosis();
   state.mode = mode;
   if (mode==='replay') state.selected.clear();
   switchControl('mode',mode);
@@ -340,6 +429,7 @@ $('openai').onclick = () => {
   $('baseUrl').value=preset.base_url;
   $('model').value=preset.model;
   $('wire').value=preset.wire_api;
+  clearDiagnosis();
   updateMode();
   if (!preset.has_api_key) $('key').focus();
 };
@@ -374,15 +464,13 @@ $('settings').onsubmit = async event => {
     linear_backend:$('backend').disabled?'minizinc':$('backend').value,
     audit_limit:state.mode==='baseline'?0:Number($('audit').value)
   };
-  if (live) Object.assign(params,{
-    reasoning_effort:$('effort').value, reasoning_summary:!$('askSummary').disabled && $('askSummary').checked,
-    matrix_context:$('context').value, repairs:Number($('repairs').value),
-    base_url:$('baseUrl').value.trim(), llm_model:$('model').value.trim(),
-    llm_timeout:Number($('llmTimeout').value), api_key:$('key').value, wire_api:$('wire').value
+  if (live) Object.assign(params,connectionParams(),{
+    matrix_context:$('context').value, repairs:Number($('repairs').value)
   });
   if (state.mode==='replay') params.replay_from=$('replay').value;
   try {
     const result = await api('runs',params);
+    if ($('key').value) clearDiagnosis();
     $('key').value='';
     state.runId=result.id;
     await showHistory();

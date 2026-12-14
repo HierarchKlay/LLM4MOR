@@ -10,6 +10,8 @@
 
 ## 1. 打开本地实验页面
 
+在「LLM 重构 → 模型连接」点「测试连接」即可单独检查服务。固定短消息可能计费，不传算例。遇到 `LLM API returned invalid JSON` 时，展开「技术细节」或选择「复制脱敏诊断」。各层错误的含义与处理方法见[架构说明第 10 节](architecture.md#10-网页-api-诊断与排查)。
+
 个人 MacBook 可先用 [Mac 试跑指南](mac-setup.md) 和内置示例测试，无需准备完整数据集。Ubuntu 办公机首次使用可按[离线部署指南](ubuntu-setup.md)安装。日常启动只需一行。
 
 ```bash

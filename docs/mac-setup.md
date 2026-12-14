@@ -62,7 +62,7 @@ bash scripts/mac.sh native
 
 1. 选择「内置示例」，点击「勾选示例并设置 30 秒、1 线程、枚举上限 8」选择 `choice`。可以先选「仅基线」验证网页调度、状态刷新和结果页面。
 2. 切换到「LLM 重构」，打开「模型连接」，选择「使用 OpenAI 原生 API」。检查接口地址为 `https://api.openai.com/v1`，接口格式为 `Responses`，模型选择账户可用的版本，例如 [gpt-5.4-mini](https://developers.openai.com/api/docs/models/gpt-5.4-mini)。
-3. 从 [OpenAI API 控制台](https://platform.openai.com/api-keys) 获取个人 API 密钥，填入网页的密钥框。若已在启动终端配好 `OPENAI_API_KEY`，可按网页提示直接使用。密钥不要写进仓库、脚本或截图。[API 用量单独计费](https://help.openai.com/en/articles/9039756-billing-settings-in-chatgpt-vs-platform)，留意项目额度。修复或额外查询可能产生多次请求。
+3. 从 [OpenAI API 控制台](https://platform.openai.com/api-keys) 获取个人 API 密钥，填入网页的密钥框。若已在启动终端配好 `OPENAI_API_KEY`，可按网页提示直接使用。密钥不要写进仓库、脚本或截图。[API 用量单独计费](https://help.openai.com/en/articles/9039756-billing-settings-in-chatgpt-vs-platform)，留意项目额度。修复或额外查询可能产生多次请求。先点「测试连接」验证接口，测试可能计费，不会发送算例。若失败，查看[连接诊断与排查](architecture.md#10-网页-api-诊断与排查)。
 4. 保留 B，在「高级设置」确认修复上限为 1。求解时限不含模型请求耗时。推理强度默认由模型决定。如需公开摘要，可选支持推理的 Responses 模型，设置 `medium` 并打开「请求推理摘要」。摘要默认关闭，能否返回取决于接口和模型。
 5. 完成后核对三组的目标和回验状态。在「实验记录」打开本例，展开「LLM 输入与输出」，按生成轮次和请求查看资料、查询、改写理由、映射、耗时和 Token 用量。旧记录可展示已有消息，无法补回未记录的统计或摘要。冻结复跑不会再次请求模型。详见[调用日志说明](mip-to-cp.md#llm-trace)。
 6. 打开「经验库」，查看本例的建模理由、映射和复核建议。点击「导出 JSON」只导出当前筛选的条目。新实验不会检索这些内容。详见[经验归档与实验隔离](mip-to-cp.md#lessons)。

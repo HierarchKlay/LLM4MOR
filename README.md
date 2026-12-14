@@ -7,6 +7,8 @@ Currently, modeling languages AMPL and MiniZinc are supported; other formats can
 
 ### MIPLIB 2017 · MIP → CP
 
+[实验台架构与复现实验指南](docs/architecture.md) · [API 连接诊断](docs/architecture.md#10-网页-api-诊断与排查)
+
 The primary comparison in this fork is **A vs C**. How often can an LLM reformulate a pure-integer MIP so that OR-Tools CP-SAT solves it faster than HiGHS solves the original MPS? An optional direct linear CP translation (B) helps isolate the effect of modeling. The live loop feeds compilation and solution verification failures back to the LLM for repair.
 
 Run `python3 -m mip_to_cp web` (or `mipcp web` with the offline launcher) and open [the local dashboard](http://127.0.0.1:8765/). Select instances by name or evidence tier, configure runs and inspect results. The CLI also supports frozen-candidate replay with different seeds and search settings. [实验流程与操作指南](docs/mip-to-cp.md) · [MIP → CP 建模研究依据](docs/mip-to-cp-research.md)

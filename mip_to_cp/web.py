@@ -20,6 +20,7 @@ from zipfile import BadZipFile
 from llm_client import api_key_for, is_openai_url
 from .benchmark import PAIRS, compare_batch, select_cases
 from .catalog import SUBTIERS, TOY_INDEX, catalog_rows, select_rows
+from .connection import diagnose, invalid_settings
 from .experiment import save_json
 from .prepare import preferred_models
 from .solver_stats import solver_stats
@@ -61,6 +62,16 @@ def _string(params, field, default=''):
     if not isinstance(value, str) or any(c in value for c in ('\n', '\r', '\0')):
         raise ValueError(f'{field} 应为单行文字')
     return value.strip()
+
+
+def _reasoning(params):
+    effort = _string(params, 'reasoning_effort')
+    summary = params.get('reasoning_summary', False)
+    if effort not in ('', 'none', 'low', 'medium', 'high', 'xhigh') or type(summary) is not bool:
+        raise ValueError('请选择有效的推理设置')
+    if summary and (params.get('wire_api') != 'responses' or effort == 'none'):
+        raise ValueError('请在 Responses 接口下启用推理，再请求摘要')
+    return effort, summary
 
 
 def _json(path):
@@ -158,6 +169,7 @@ class Dashboard:
             raise ValueError('请使用仓库内独立的 runs 目录')
         self.metadata.mkdir(exist_ok=True, parents=True)
         self.lock = threading.Lock()
+        self.probe_lock = threading.Lock()
         self.job = None
 
     def _default(self, key):
@@ -320,12 +332,7 @@ class Dashboard:
         if mode == 'live':
             args.extend(['--live', '--wire-api', _string(params, 'wire_api', 'chat'),
                          '--matrix-context', _string(params, 'matrix_context', 'summary')])
-            effort = _string(params, 'reasoning_effort')
-            summary = params.get('reasoning_summary', False)
-            if effort not in ('', 'none', 'low', 'medium', 'high', 'xhigh') or type(summary) is not bool:
-                raise ValueError('请选择有效的推理设置')
-            if summary and (params.get('wire_api') != 'responses' or effort == 'none'):
-                raise ValueError('请在 Responses 接口下启用推理，再请求摘要')
+            effort, summary = _reasoning(params)
             if effort:
                 args.extend(['--reasoning-effort', effort])
             if summary:
@@ -397,6 +404,33 @@ class Dashboard:
             env['OPENAI_API_KEY' if official else 'LLM_API_KEY'] = key
             env.update(LLM_BASE_URL=base, LLM_MODEL=model)
         return env
+
+    def test_connection(self, params):
+        # Never start an experiment, read a case or persist connection results.
+        if not self.probe_lock.acquire(blocking=False):
+            return invalid_settings('busy')
+        try:
+            try:
+                env = self._connection(params, 'live')
+                effort, summary = _reasoning(params)
+            except ValueError:
+                defaults = self.config()
+                base = params.get('base_url', defaults['base_url'])
+                model = params.get('llm_model', defaults['llm_model'])
+                if isinstance(base, str) and not base.strip():
+                    return invalid_settings('missing_url')
+                if isinstance(model, str) and not model.strip():
+                    return invalid_settings('missing_model')
+                if (isinstance(base, str) and is_openai_url(base.strip())
+                        and not params.get('api_key') and not api_key_for(base.strip())):
+                    return invalid_settings('missing_key')
+                return invalid_settings('settings')
+            return diagnose(base=env['LLM_BASE_URL'], model=env['LLM_MODEL'],
+                            key=env.get('LLM_API_KEY') or env.get('OPENAI_API_KEY', ''),
+                            wire=_string(params, 'wire_api', 'chat'), effort=effort, summary=summary,
+                            timeout=params.get('llm_timeout', 180))
+        finally:
+            self.probe_lock.release()
 
     def start(self, params):
         run_id = time.strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(3)
@@ -603,6 +637,8 @@ class _Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length) or b'{}')
             if not isinstance(body, dict):
                 raise ValueError('请求须为 JSON 对象')
+            if path == '/api/connection-test':
+                return self._send(200, app.test_connection(body))
             if path == '/api/runs':
                 return self._send(201, app.start(body))
             if len(parts) == 5 and parts[1:3] == ['api', 'runs'] and parts[4] == 'stop':

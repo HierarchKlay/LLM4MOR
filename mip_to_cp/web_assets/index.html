@@ -90,8 +90,26 @@
           <p id="externalNotice" hidden>启动重构后，所选算例的建模资料将发送至 OpenAI，按 API 用量计费。请只使用允许外发的数据。</p>
           <label>接口地址<input id="baseUrl" type="url" placeholder="http://localhost:8000/v1" autocomplete="off"></label>
           <label>模型名称<input id="model" placeholder="填写服务端的模型名"></label>
-          <label><span id="keyLabel">API Key（可选）</span><input id="key" type="password" autocomplete="off" placeholder="仅用于本次实验"></label>
+          <label><span id="keyLabel">API Key（可选）</span><input id="key" type="password" autocomplete="off" placeholder="用于测试和本次实验"></label>
           <label>接口格式<select id="wire"><option value="chat">Chat Completions</option><option value="responses">Responses</option></select></label>
+          <p id="endpointHint"></p>
+          <div class="row connection-test">
+            <button type="button" class="outlined" id="testConnection" aria-describedby="testNotice" aria-controls="connectionResult">测试连接</button>
+            <p id="testNotice">点击后发送固定测试消息，可能计费。不传算例，不计入实验记录。</p>
+          </div>
+          <section id="connectionResult" aria-live="polite" hidden>
+            <strong id="diagnosisTitle"></strong>
+            <p id="diagnosisHint"></p>
+            <details id="diagnosisDetails">
+              <summary>技术细节</summary>
+              <dl id="diagnosisFields"></dl>
+            </details>
+            <div class="row">
+              <button type="button" id="copyDiagnosis" class="link">复制脱敏诊断</button>
+              <span id="copyStatus" class="muted"></span>
+            </div>
+            <textarea id="manualDiagnosis" aria-label="脱敏诊断文本" rows="7" readonly hidden></textarea>
+          </section>
         </details>
         <details id="advanced">
           <summary><span data-icon="sliders"></span>高级设置</summary>
