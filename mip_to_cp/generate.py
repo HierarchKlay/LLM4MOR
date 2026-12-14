@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from llm_client import LLMClient, LLMHTTPError, new_call_record
+from llm_client import LLMClient, LLMHTTPError, LLMRequestError, new_call_record
 from .catalog import is_lesson, looks_like_answer
 from .lookup import normalize_query, query_page
 
@@ -302,19 +302,20 @@ def validate_candidate(value: dict, *, sense: str | None = None) -> dict:
     return value
 
 
-def _logged_chat(client, messages, record):
-    """Measure the API call only, excluding local validation and tool execution."""
+def _logged_chat(client, messages, record, on_retry):
+    """Measure the whole logical API call including network attempts and waits."""
     started = time.monotonic()
     try:
         if isinstance(client, LLMClient):
-            raw = client.chat(messages, temperature=0, record=record)
+            raw = client.chat(messages, temperature=0, record=record, on_retry=on_retry)
         else:
             # Existing lightweight clients need only implement the text interface.
             raw = client.chat(messages, temperature=0)
         record.update(status="ok", error=None)
         return raw
-    except LLMHTTPError as error:
-        record["error"] = f"HTTP {error.status}"
+    except LLMRequestError as error:
+        record["status"] = "error"
+        record["error"] = f"HTTP {error.status}" if isinstance(error, LLMHTTPError) else error.category
         raise
     finally:
         record["seconds"] = round(time.monotonic() - started, 6)
@@ -322,6 +323,20 @@ def _logged_chat(client, messages, record):
 
 def _ask(client, messages, attempt, lookup, sense):
     calls = []
+
+    def publish_calls():
+        pending = attempt / "calls.json.tmp"
+        pending.write_text(json.dumps({"schema_version": 1, "calls": calls},
+                                      ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        pending.replace(attempt / "calls.json")
+
+    def on_retry(count, reason, delay):
+        calls[-1].update(status="retrying", error=reason)
+        publish_calls()
+        name = attempt.parent.parent.parent.name
+        print(f"{name} · C · LLM 请求 {len(calls)} 失败（{reason}），"
+              f"{delay:g} 秒后重试 {count}/{client.retries}", flush=True)
+
     for round_no in range(QUERY_LIMIT + 1):
         prompt_file = "prompt.json" if round_no == 0 else f"prompt-{round_no + 1}.json"
         (attempt / prompt_file).write_text(json.dumps(messages, ensure_ascii=False, indent=2),
@@ -331,7 +346,7 @@ def _ask(client, messages, attempt, lookup, sense):
                       status="error", error="Model request failed")
         calls.append(record)
         try:
-            raw = _logged_chat(client, messages, record)
+            raw = _logged_chat(client, messages, record, on_retry)
             raw_file = attempt / "reply.txt"
             raw_file.write_text(raw, encoding="utf-8")
             record["reply_file"] = raw_file.name
@@ -345,10 +360,7 @@ def _ask(client, messages, attempt, lookup, sense):
             record["reply_file"] = query_file.name
         finally:
             # Publish each completed call atomically, even when its reply failed validation.
-            pending = attempt / "calls.json.tmp"
-            pending.write_text(json.dumps({"schema_version": 1, "calls": calls},
-                                          ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            pending.replace(attempt / "calls.json")
+            publish_calls()
         result = query_page(lookup(query), QUERY_RESULT_LIMIT)
         payload = {"query": query, "coverage": "requested original-MPS subset only",
                    "result_json_chars": len(result), "result": result,

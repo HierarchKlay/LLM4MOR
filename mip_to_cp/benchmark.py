@@ -101,11 +101,13 @@ def _observe(row, pair, clock):
     result = dict(instance=row['instance'], tier=row.get('subtier') or row.get('tier'),
                   kind=row.get('C', {}).get('kind'), source=row.get('candidate_source'),
                   status=row.get('status'), issue=issue, cap_seconds=cap,
-                  seed=protocol.get('seed'), workers=protocol.get('workers'),
+                  seed=protocol.get('seed'), workers=protocol.get('workers'), jobs=protocol.get('jobs', 1),
                   generation_seconds=row.get('candidate_generation_seconds'),
                   route_seconds=(row.get('primary_comparison') or {}).get('candidate_route_seconds'))
     for key, group, value, state in zip(pair, groups, times, states):
+        source = group.get('reused_from') or {}
         result[key] = dict(state='unranked' if issue and state == 'solved' else state,
+                           reused_from=source.get('run_id'), jobs=source.get('jobs', result['jobs']),
                            status=group.get('status'), verification=group.get('verification'),
                            version=group.get('version') or group.get('solver_version'),
                            limit_seconds=(group.get('performance') or {}).get('limit_seconds'),

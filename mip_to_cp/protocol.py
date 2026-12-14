@@ -15,6 +15,10 @@ def file_hash(path):
     return digest.hexdigest()
 
 
+def logical_cpus():
+    return len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()
+
+
 def protocol(options):
     cpu = platform.processor()
     try:
@@ -30,6 +34,9 @@ def protocol(options):
         'reasoning_effort': options.reasoning_effort, 'reasoning_summary': options.reasoning_summary,
         'linear_baseline': not options.skip_linear, 'max_repairs': options.repairs,
         'matrix_context': options.matrix_context,
+        'jobs': getattr(options, 'jobs', 1),
+        'llm_retries': getattr(options, 'llm_retries', 3),
+        'llm_timeout': getattr(options, 'llm_timeout', 180),
         'clock': 'engine_input_wall',
         'clock_scope': {'A': 'native input preparation, MPS reading and HiGHS.run',
                         'B': ('MPS import and SAT with native OR-Tools scaling'
@@ -41,8 +48,7 @@ def protocol(options):
         'environment': {'system': platform.system(), 'release': platform.release(),
                         'arch': platform.machine(), 'processor': cpu or None,
                         'python': platform.python_version(),
-                        'available_logical_cpus': (len(os.sched_getaffinity(0))
-                                                   if hasattr(os, 'sched_getaffinity') else os.cpu_count())},
+                        'available_logical_cpus': logical_cpus()},
     }
 
 

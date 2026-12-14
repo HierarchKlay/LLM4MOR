@@ -69,8 +69,45 @@ function sourceLabels(row) {
   if (row.has_description) labels.push('描述');
   return labels.length ? labels.map(x => `<span>${x}</span>`).join('') : '—';
 }
+function updateBudget() {
+  const demo=state.scope==='demo';
+  $('jobLabel').hidden=$('jobs').disabled=demo;
+  const requested=demo?1:Number($('jobs').value);
+  const jobs=Math.min(requested,state.selected.size || requested);
+  const workers=Number($('workers').value);
+  const cpus=state.config?.logical_cpus;
+  const hint=$('jobHint');
+  const total=workers*jobs;
+  if (!$('workers').validity.valid || !$('jobs').validity.valid) {
+    hint.textContent='每例至少 1 线程，可同时运行 1 至 32 例。';
+    hint.classList.add('warning');
+    return;
+  }
+  const overloaded=cpus>0 && total>cpus;
+  hint.classList.toggle('warning',overloaded);
+  hint.textContent=`最多 ${jobs} 例 × ${fmt(workers)} 线程 = ${fmt(total)} 线程` +
+    (cpus>0?` · 可用 ${fmt(cpus)} 个逻辑 CPU`:'') +
+    (overloaded?'。线程数超出可用 CPU，建议降低并行数或每例线程数。':
+     jobs>1?'。并行时会共享 CPU 和内存，正式计时建议串行。':'');
+}
+function updateReuseHint() {
+  const groups=state.mode==='baseline' || $('linear').checked?'A / B':'A';
+  const selected=$('reuseFrom').value;
+  $('reuseLabel').textContent=`复用历史基线（${groups}）`;
+  $('reuseState').textContent=selected?`已选历史 ${groups}`:'';
+  $('reuseHint').textContent=selected ?
+    '逐例逐组核对输入和求解设置。匹配时沿用原耗时，缺失或不兼容时重新求解。正式计时建议关闭。' :
+    '可选已结束的记录，包括中断前的结果。与 C 组模型选择相互独立。';
+}
+function resetReuse() {
+  $('reuseFrom').value='';
+  updateReuseHint();
+}
+for (const id of ['jobs','workers']) $(id).oninput=updateBudget;
+$('reuseFrom').onchange=updateReuseHint;
 function counts() {
   const size = state.selected.size;
+  updateBudget();
   const visible = new Set(filtered().map(row=>row.instance));
   const hidden = [...state.selected].filter(name=>!visible.has(name)).length;
   $('selected').textContent = `已选 ${size} 个算例` + (hidden ? `（筛选外 ${hidden}）` : '');
@@ -311,6 +348,7 @@ function updateMode() {
   $('keyLabel').textContent = official && !saved ? 'OpenAI API Key（必填）' : 'API Key（可选）';
   $('key').required = Boolean(official && !saved && live);
   $('key').placeholder = saved ? '已配置对应接口密钥' : '用于测试和本次实验';
+  updateReuseHint();
   counts();
 }
 
@@ -464,12 +502,15 @@ $('settings').onsubmit = async event => {
     linear_backend:$('backend').disabled?'minizinc':$('backend').value,
     audit_limit:state.mode==='baseline'?0:Number($('audit').value)
   };
+  if (state.scope!=='demo') params.jobs=state.selected.size>1?Number($('jobs').value):1;
+  if ($('reuseFrom').value) params.reuse_from=$('reuseFrom').value;
   if (live) Object.assign(params,connectionParams(),{
-    matrix_context:$('context').value, repairs:Number($('repairs').value)
+    matrix_context:$('context').value, repairs:Number($('repairs').value), llm_retries:Number($('llmRetries').value)
   });
   if (state.mode==='replay') params.replay_from=$('replay').value;
   try {
     const result = await api('runs',params);
+    resetReuse();
     if ($('key').value) clearDiagnosis();
     $('key').value='';
     state.runId=result.id;
@@ -504,6 +545,13 @@ async function loadRuns() {
   const {runs, active} = await api('runs');
   state.runs = runs;
   state.active = active;
+  const selector=$('reuseFrom');
+  const selected=selector.value;
+  const choices=runs.filter(r=>r.status!=='running' && (r.supports_reuse ?? (r.completed>0)));
+  selector.replaceChildren(new Option('不复用，重新求解',''),...choices.map(r=>
+    new Option(`${r.id} · ${r.completed?r.completed+' 例':'基线快照'} · ${statusText[r.status] || r.status}`,r.id)));
+  if (choices.some(r=>r.id===selected)) selector.value=selected;
+  updateReuseHint();
   $('service').textContent = active ? '实验运行中' : '本地服务';
   counts();
 }
@@ -533,6 +581,27 @@ function objectiveCell(value) {
   }
   return `<span title="${raw}">${match[1]}${n/d}${tail?'.'+tail:''}</span>`;
 }
+function historyBadge(group) {
+  const source=group?.reused_from;
+  if (!source) return '';
+  const hint=`沿用历史耗时 · ${source.run_id || '历史记录'} · 并行上限 ${fmt(source.jobs || 1)} 例`;
+  return ` <span class="history-badge" title="${escapeHTML(hint)}">历史</span>`;
+}
+function reuseNotes(report) {
+  const reuse=report.baseline_reuse;
+  const lines=[];
+  let reused=false;
+  for (const key of ['A','B']) {
+    const source=report.groups?.[key]?.reused_from;
+    if (source) {
+      reused=true;
+      const via=source.via && source.via!==source.run_id ? `，经 ${source.via} 复用`:'';
+      lines.push(`${key} 沿用 ${source.run_id || reuse?.run_id} 的结果和耗时（并行上限 ${fmt(source.jobs || 1)} 例${via}）`);
+    } else if (reuse?.misses?.[key]) lines.push(`${key} 重新求解 · ${reuse.misses[key]}`);
+  }
+  if (reused) lines.push('历史记录与本次负载可能不同，比较时请核对运行环境。');
+  return lines.length?`<div class="history-note">${lines.map(escapeHTML).join('<br>')}</div>`:'';
+}
 function groupDetail(report) {
   const groups = report.groups || {};
   const keys = ['A','C','B'].filter(k=>groups[k]);
@@ -540,7 +609,7 @@ function groupDetail(report) {
   const metrics = keys.map(k=>{
     const group = groups[k];
     const verification = group.verification === 'PASS' ? '通过' : group.verification === 'FAIL' ? '失败' : '无解可验';
-    return [k,label(group.status),objectiveCell(group.original_objective),objectiveCell(group.original_bound),
+    return [k+historyBadge(group),label(group.status),objectiveCell(group.original_objective),objectiveCell(group.original_bound),
             seconds(group.first_solution_seconds),seconds(group.seconds),verification];
   });
   const points = [...new Set(keys.flatMap(k=>(groups[k].performance?.checkpoints||[]).map(p=>p.seconds)))].sort((a,b)=>a-b);
@@ -572,16 +641,19 @@ function groupDetail(report) {
     return msg?`<p class="error">${k} · ${reported}${escapeHTML(msg)}</p>`:'';
   }).join('');
   return `<h2>${escapeHTML(report.instance)}</h2>
-    <p>${label(report.status)} · ${escapeHTML(comparison)} · ${fmt(report.limit_seconds)} s / 组</p>
+    <p>${label(report.status)} · ${escapeHTML(comparison)} · ${fmt(report.limit_seconds)} s / 组${report.workers!=null?` · 每例 ${fmt(report.workers)} 线程`:''}${report.protocol?.jobs>1?` · 并行上限 ${fmt(report.protocol.jobs)} 例`:''}</p>
+    ${reuseNotes(report)}
     ${report.diagnostic?`<p class="error">${escapeHTML(report.diagnostic)}</p>`:''}
     <div class="block">${table(['组','求解状态','目标值','界','首解','墙钟','原解回验'],metrics)}</div>
     ${errors}
     ${groups.B?.numeric_mode==='ortools_mip_scaling'?'<p>B 由 OR-Tools 直接读取 MPS 并自动缩放。该入口不提供首解时间，最优状态受数值容差影响。</p>':''}
     ${points.length?`<details class="block"><summary>分时目标值 / 界 <small>${points.length} 个时间点</small></summary>${table(['时间',...keys],snapshots)}<p>* 为求解器报告的中间解。数值使用原模型单位，悬停在小数上可查看原分数。</p></details>`:''}
-    ${groups.C?`<div class="stats block">${metric('生成总耗时', seconds(report.candidate_generation_seconds))}
-      ${metric('C 路线耗时',seconds(primary.candidate_route_seconds))}${metric('A / C 求解用时比',primary.A_over_C_wall_time!=null ? primary.A_over_C_wall_time.toFixed(2)+'×':'—')}
-      ${metric('A / C 路线用时比',primary.A_over_C_route_time!=null ? primary.A_over_C_route_time.toFixed(2)+'×':'—')}</div>
-      <p>用时比大于 1 表示 C 更快。C 的界与最优证明针对候选模型，原解回验只检查返回的赋值。</p>`:''}
+    ${groups.C?`<div class="stats block">${metric('A / C 求解用时比',primary.A_over_C_wall_time!=null ? primary.A_over_C_wall_time.toFixed(2)+'×':'—')}
+      ${metric('A 求解墙钟',seconds(groups.A?.seconds))}${metric('C 最后一轮求解墙钟',seconds(groups.C.seconds))}</div>
+      <p>用时比大于 1 表示 C 求解更快。求解墙钟不含模型请求与重试等待。C 的最优证明针对候选模型，回验只检查返回的赋值。</p>
+      <details><summary>生成与路线耗时</summary>
+        ${table(['生成总耗时','C 路线耗时','A / C 路线用时比'],[[seconds(report.candidate_generation_seconds),seconds(primary.candidate_route_seconds),primary.A_over_C_route_time!=null ? primary.A_over_C_route_time.toFixed(2)+'×':'—']])}
+        <p>生成耗时包含网络请求和重试等待，路线耗时还计入转换与各轮求解。</p></details>`:''}
     ${report.replay?.generation_seconds!=null?`<p>冻结候选最初生成用时 ${seconds(report.replay.generation_seconds)}，本次单列。</p>`:''}
     ${keys.length?solverPanel(state.runId,report.instance):''}
     ${tracePanel(report,state.runId)}
@@ -598,6 +670,14 @@ function drawAggregate(report, rows) {
   const paired = report.primary_comparison?.matched_optimal_pairs;
   const showAC = rows.some(row=>row.A) && rows.some(row=>row.C);
   const keys = ['A','C','B'].filter(k=>rows.some(row=>row[k]));
+  const history=['A','B'].filter(k=>keys.includes(k)).map(k=>[k,rows.filter(row=>row[k]?.reused_from).length]);
+  const reused=history.some(([,count])=>count);
+  const parallel=(report.effective_jobs ?? report.jobs)>1;
+  const setup=[];
+  if (report.jobs!=null) setup.push(`并行上限 ${fmt(report.effective_jobs ?? report.jobs)} 例`);
+  if (report.workers!=null) setup.push(`每例 ${fmt(report.workers)} 线程`);
+  if (report.reuse_from || reused) setup.push('复用基线 ' + (history.map(([k,count])=>`${k} ${count} 例`).join('、') || '0 例') +
+    (report.reuse_from?`（来源 ${report.reuse_from}）`:''));
   const cuts = report.performance?.checkpoints || [];
   const main = report.primary_comparison;
   const percent = value => value == null ? '—' : (100*value).toFixed(1) + '%';
@@ -608,7 +688,7 @@ function drawAggregate(report, rows) {
   }
   const proportions = showAC && paired!=null ? `
     ${table(['计时范围','C 更快例数','占已统计算例','占可比配对'],rates)}
-    <p>仅比较双方证优、回验通过且目标一致的算例。缺少路线用时的配对不参与第二行比较。</p>
+    <p>仅比较双方证优、回验通过且目标一致的算例。以最后一轮求解为主，路线用时包含模型请求和重试等待。缺少路线用时的配对不参与第二行比较。</p>
     ${rows.some(row=>row.candidate_source==='frozen_run')?'<p>复用模型时，生成用时计为零。</p>':''}
     ${main.C_unchanged_models?`<p>有 ${Number(main.C_unchanged_models)} 例 C 模型与线性基线的文本相同。</p>`:''}` : '';
   const reviewCount = rows.filter(needsReview).length;
@@ -617,7 +697,9 @@ function drawAggregate(report, rows) {
     keys.map(k=>metric(`${k} · 最终回验通过`,rows.filter(row=>row[k]?.verification==='PASS').length)).join('');
   const tiers=[...new Set(rows.map(row=>row.subtier||row.tier).filter(Boolean))].sort();
   const filters = showAC ? ['C_faster','A_faster','tie','C_only_optimal','A_only_optimal','neither_optimal','excluded','unavailable'] : [];
-  return `<div class="stats block">${metrics}${metric('需检查',reviewCount)}</div>
+  return `${setup.length?`<p class="batch-setup">${escapeHTML(setup.join(' · '))}</p>`:''}
+    ${parallel || reused?`<div class="history-note">${reused?'标记为「历史」的组沿用原始耗时。':''}${parallel?'并行运行会共享 CPU 和内存。':''}运行负载可能不同，正式计时建议关闭复用并串行复测。</div>`:''}
+    <div class="stats block">${metrics}${metric('需检查',reviewCount)}</div>
     ${analysisPanel(state.runId,rows)}
     ${proportions || cuts.length ? `<details id="compareDetails"><summary>${proportions?'A / C 用时对照与分时统计':'分时统计'}</summary>
       ${proportions}
@@ -690,7 +772,7 @@ function initBatch(rows, saved) {
           if (!g) return '—';
           const status=g.verification==='FAIL'?'<span class="error">回验失败</span>':label(g.status);
           const obj=g.original_objective==null?'':`<small>目标 ${objectiveCell(g.original_objective)}</small>`;
-          return `${status} · ${seconds(g.seconds)}${obj}`;
+          return `${status} · ${seconds(g.seconds)}${historyBadge(g)}${obj}`;
         }),
         `<span class="badge ${color}">${escapeHTML(detail||row.status)}</span>${extra?`<small>${extra}</small>`:''}`];
     });
@@ -740,6 +822,10 @@ function drawReport(job) {
   const rows=asCases(report);
   const running=job.status==='running';
   const repeat=rows.some(canReplay);
+  const hasSnapshot=!running && state.runs.some(r=>r.id===job.id && r.supports_reuse);
+  const pendingMessage=running?'正在求解，完成首例后显示统计。':
+    hasSnapshot?'尚无完整算例报告。已保存的基线快照可在「高级设置 → 复用历史基线」中选择。':'还没有生成结果。';
+  const pendingSetup=report?.jobs?`并行上限 ${fmt(report.effective_jobs ?? report.jobs)} 例 · 每例 ${fmt(report.workers)} 线程`:'';
   const lastCut = $('cut')?.value;
   const saved={};
   if ($('batchTools') && $('report').dataset.runId===job.id) {
@@ -760,13 +846,13 @@ function drawReport(job) {
     <div class="row">${running?'<button id="stop" class="outlined danger">停止实验</button>':''}
       ${report?'<button class="outlined" id="download">导出 JSON</button>':''}
       ${!running && repeat?'<button class="primary" id="repeat">复用模型</button>':''}</div></div>
-    ${report?.scope==='toy'?'<p>合成算例仅用于功能测试。'+(rows.every(r=>r.candidate_source==='supplied_candidate')?'本次 C 组使用固定模型，未调用 GPT。':'')+'</p>':''}
+    ${report?.scope==='toy'?'<p>合成算例仅用于功能测试。'+(rows.length && rows.every(r=>r.candidate_source==='supplied_candidate')?'本次 C 组使用固定模型，未调用 GPT。':'')+'</p>':''}
     ${running && job.log ? `<p>${escapeHTML(job.log.trim().split('\n').at(-1))}</p>` : ''}
     ${running?`<progress value="${job.completed}" max="${job.total}"></progress>`:''}
     ${job.log?`<details id="jobLog" class="block" ${expanded||(!report?.cases && job.status==='failed')?'open':''}><summary>运行日志</summary><pre>${escapeHTML(job.log)}</pre></details>`:''}
-    ${!report?`<div class="empty">${running?'正在求解，完成首例后显示统计。':'还没有生成结果。'}</div>`:
+    ${!rows.length?`<div class="empty">${pendingMessage}${pendingSetup?`<p>${pendingSetup}</p>`:''}</div>`:
       report.cases?drawAggregate(report,rows):`<div class="block">${groupDetail(report)}</div>`}`;
-  if (report?.cases) initBatch(rows,saved);
+  if (report?.cases?.length) initBatch(rows,saved);
   if ($('performanceAnalysis')) initAnalysis(saved.analysis);
   if (saved.details && $('compareDetails')) $('compareDetails').open=true;
   if ($('cut')) {
@@ -782,6 +868,7 @@ function drawReport(job) {
     } catch(error) { showError(error); }
   };
   if ($('repeat')) $('repeat').onclick=async()=>{
+    resetReuse();
     showNew();
     const names = rows.filter(canReplay).map(row=>row.instance);
     const demo = state.config.demo && names.length===1 && names[0]==='choice';

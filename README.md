@@ -9,6 +9,8 @@ Currently, modeling languages AMPL and MiniZinc are supported; other formats can
 
 [实验台架构与复现实验指南](docs/architecture.md) · [API 连接诊断](docs/architecture.md#10-网页-api-诊断与排查)
 
+批量试跑可从 `--jobs 2 --workers 1` 开始。在线请求遇到临时故障默认额外重试 3 次。若上次 C 因断线失败，在网页「高级设置 → 复用历史基线（A / B）」选择原批次，或加 `--reuse-from runs/old`。程序逐例核对已完成的 A、B，只重跑缺失或不兼容的基线。[并行、重试与历史基线](docs/mip-to-cp.md#batch-controls)
+
 The primary comparison in this fork is **A vs C**. How often can an LLM reformulate a pure-integer MIP so that OR-Tools CP-SAT solves it faster than HiGHS solves the original MPS? An optional direct linear CP translation (B) helps isolate the effect of modeling. The live loop feeds compilation and solution verification failures back to the LLM for repair.
 
 Run `python3 -m mip_to_cp web` (or `mipcp web` with the offline launcher) and open [the local dashboard](http://127.0.0.1:8765/). Select instances by name or evidence tier, configure runs and inspect results. The CLI also supports frozen-candidate replay with different seeds and search settings. [实验流程与操作指南](docs/mip-to-cp.md) · [MIP → CP 建模研究依据](docs/mip-to-cp-research.md)

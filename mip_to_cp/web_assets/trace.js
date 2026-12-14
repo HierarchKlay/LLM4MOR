@@ -98,12 +98,19 @@ function tracePanel(report, runId) {
     if (!call) return note(model+' · 本次没有单次用时及 Token 记录。');
     const usage=call.usage;
     const info=[model, call.wire_api, seconds(call.seconds), fmt(usage.total_tokens)+' Token'];
+    if (call.retry_count>0) info.push(`自动重试 ${fmt(call.retry_count)} 次，等待 ${seconds(call.retry_wait_seconds)}`);
     const details=[`输入 ${fmt(usage.input_tokens)}（含缓存 ${fmt(usage.cached_tokens)}）`,
       `输出 ${fmt(usage.output_tokens)}（含推理 ${fmt(usage.reasoning_tokens)}）`,
       `HTTP 请求次数 ${fmt(call.http_attempts)}`];
     if (call.reasoning_effort) details.push('推理强度 '+call.reasoning_effort);
     if (call.summary_requested && !call.reasoning_summary) details.push('接口未返回摘要');
-    return note(info.filter(Boolean).join(' · ')) + section('调用统计',note(details.join(' · '))) +
+    const retries=Array.isArray(call.retries)?call.retries.map((item,i)=>{
+      const label={timeout:'请求超时',connection:'连接中断',invalid_json:'接口响应解析失败',
+        api_error:'模型服务临时错误',protocol:'接口回复异常'};
+      const reason=Object.hasOwn(label,item.reason)?label[item.reason]:String(item.reason || '临时错误').replace(/^http_(\d+)$/,'HTTP $1');
+      return note(`重试 ${i+1} · ${reason} · 等待 ${seconds(item.wait_seconds)}`);
+    }).join(''):'';
+    return note(info.filter(Boolean).join(' · ')) + section('调用统计',note(details.join(' · '))+retries) +
       excerpt('接口公开的推理摘要',call.reasoning_summary);
   }
 

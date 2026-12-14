@@ -7,6 +7,7 @@ import math
 import os
 import sys
 from collections import Counter
+from contextlib import closing
 from itertools import combinations
 from pathlib import Path
 from zipfile import BadZipFile
@@ -37,6 +38,8 @@ def interface():
     batch.add_argument('index', type=Path)
     batch.add_argument('instances', type=Path)
     batch.add_argument('--evidence-dir', type=Path, help='supplemental files under <dir>/<instance>/')
+    batch.add_argument('--jobs', type=int, default=1,
+                       help='simultaneous cases (1–32, default 1). Each solver still uses --workers threads')
     for sub in (catalog, batch):
         sub.add_argument('--scope', choices=['benchmark', 'collection'], default='benchmark')
         sub.add_argument('--tiers', nargs='+', action='extend', metavar='TIER',
@@ -66,6 +69,8 @@ def interface():
         sub.add_argument('--matrix-context', default='summary', choices=('summary', 'mps', 'fzn', 'both'),
                          help='optionally supplement live structured context with bounded excerpts')
         sub.add_argument('--no-native', action='store_true', help='omit the original HiGHS baseline')
+        sub.add_argument('--reuse-from', type=Path, metavar='RUN_DIR',
+                         help='reuse compatible A/B results from one previous run or batch, solve other cases normally')
         group = sub.add_mutually_exclusive_group()
         group.add_argument('--candidate', type=Path,
                            help='one fixed JSON {kind, justification, model} for all selected instances')
@@ -80,6 +85,8 @@ def interface():
         sub.add_argument('--reasoning-summary', action='store_true',
                          help='request a public reasoning summary from a compatible Responses endpoint')
         sub.add_argument('--llm-timeout', type=float, default=180)
+        sub.add_argument('--llm-retries', type=int, default=3,
+                         help='extra retries per transient API failure (0–10, default 3), independent of --repairs')
         sub.add_argument('--repairs', type=int, default=1, help='maximum additional generations on failure')
         sub.add_argument('--audit-limit', type=int, default=0, help='enumerate original integer box if size <= N')
     return parser
@@ -117,7 +124,7 @@ def summary(row, report):
                     'seconds', 'input_seconds', 'read_model_seconds', 'solve_seconds', 'flatten_seconds',
                     'generation_seconds', 'verification_seconds', 'first_solution_seconds', 'performance',
                     'numeric_mode', 'backend', 'solver_status', 'solver_stats', 'attempt',
-                    'version', 'solver_version')
+                    'version', 'solver_version', 'reused_from')
     for group, run in report['groups'].items():
         result[group] = {key: run[key] for key in group_fields if key in run}
     for left, right in combinations(('A', 'B', 'C'), 2):
@@ -130,7 +137,7 @@ def summary(row, report):
     return result
 
 
-def write_batch(output, results, scope, checkpoints=None):
+def write_batch(output, results, scope, checkpoints=None, *, jobs=1, workers=1, selected=None, reuse_from=None):
     cases = Counter(r['status'] for r in results)
     kinds = {}
     for row in results:
@@ -144,12 +151,49 @@ def write_batch(output, results, scope, checkpoints=None):
             counts['matched_A_C_optimal_pairs'] += int('A_over_C_wall_time' in row)
     by_claim = {kind: summarize_performance(
         [r for r in results if r.get('C', {}).get('kind') == kind], checkpoints=checkpoints) for kind in kinds}
+    selected = [r.get('instance') for r in results] if selected is None else selected
     save_json(output / 'batch.json', {
+        'jobs': jobs, 'effective_jobs': min(jobs, len(selected)), 'workers': workers,
+        'planned': len(selected), 'selected_instances': selected,
+        'reuse_from': reuse_from.resolve().name if reuse_from else None,
+        'reused_counts': {g: sum('reused_from' in r.get(g, {}) for r in results) for g in ('A', 'B')},
         'scope': scope, 'primary_comparison': summarize_primary(results),
         'outcomes': dict(cases), 'by_claim': kinds,
         'performance': summarize_performance(results, checkpoints=checkpoints),
         'performance_by_claim': by_claim, 'cases': results,
     })
+
+
+def _batch_case(row, source, args, client, reference):
+    """One case owns one output directory. Keep the shared report in the parent."""
+    name = row['instance']
+    record = {'instance': name, 'tier': row['tier'], 'subtier': row['subtier']}
+    try:
+        if Path(name).name != name or name in ('.', '..'):
+            raise ValueError('Invalid instance name in catalog')
+        if source is None:
+            record.update(status='MISSING_INPUT')
+        else:
+            files = []
+            if args.evidence_dir:
+                files = sorted(p for p in (args.evidence_dir / name).rglob('*') if p.is_file())
+            evidence = inputs(row, files, args)
+            report = experiment(source, args.output / name, args, evidence=evidence, client=client,
+                                reference=reference,
+                                replay_dir=args.replay_from / name if args.replay_from else None)
+            return summary(row, report)
+    except (ValueError, OSError, BadZipFile) as exc:
+        record.update(status='ERROR', diagnostic=str(exc))
+    return record
+
+
+def _cases(tasks, jobs):
+    if jobs == 1:
+        for index, task in enumerate(tasks):
+            yield index, _batch_case(*task)
+    else:
+        from .parallel import parallel_cases
+        yield from parallel_cases(tasks, jobs)
 
 
 def execute(args):
@@ -175,6 +219,15 @@ def execute(args):
         raise ValueError('Invalid worker count, time limit, audit limit or repair count')
     if not 0 <= args.seed <= 2147483647:
         raise ValueError('--seed must be between 0 and 2147483647')
+    if not 0 <= args.llm_retries <= 10:
+        raise ValueError('--llm-retries must be between 0 and 10')
+    if args.command == 'batch' and not 1 <= args.jobs <= 32:
+        raise ValueError('--jobs must be between 1 and 32')
+    if args.reuse_from:
+        if args.reuse_from.resolve() == args.output.resolve():
+            raise ValueError('--reuse-from and --output must be different directories')
+        if not any((args.reuse_from / f).is_file() for f in ('report.json', 'batch.json', 'baselines.json')):
+            raise ValueError('--reuse-from needs a run or batch with report.json, batch.json or baselines.json')
     checkpoints = args.checkpoints
     if checkpoints is None:
         checkpoints = [t for t in (60, 300, 600) if t <= args.seconds]
@@ -206,7 +259,7 @@ def execute(args):
         key = api_key_for(args.base_url)
         if is_openai_url(args.base_url) and not key:
             raise ValueError('OpenAI requires an API key. Set OPENAI_API_KEY or enter it in the dashboard.')
-        client = LLMClient(args.base_url, key, args.llm_model, timeout=args.llm_timeout,
+        client = LLMClient(args.base_url, key, args.llm_model, timeout=args.llm_timeout, retries=args.llm_retries,
                            wire_api=args.wire_api, json_mode=is_openai_url(args.base_url),
                            reasoning_effort=args.reasoning_effort, reasoning_summary=args.reasoning_summary)
     references = read_references(args.solu) if args.solu else {}
@@ -239,36 +292,32 @@ def execute(args):
     # The toy index is read in full, but never label synthetic results as MIPLIB.
     scope = 'toy' if args.index.resolve() == Path(__file__).resolve().parents[1] / TOY_INDEX else args.scope
     fresh_directory(args.output)
-    results = []
-    for row in rows:
-        name = row['instance']
-        record = {'instance': name, 'tier': row['tier'], 'subtier': row['subtier']}
-        try:
-            if Path(name).name != name or name in ('.', '..'):
-                raise ValueError('Invalid instance name in catalog')
-            if name not in paths:
-                record.update(status='MISSING_INPUT')
-            else:
-                files = []
-                if args.evidence_dir:
-                    files = sorted(p for p in (args.evidence_dir / name).rglob('*') if p.is_file())
-                evidence = inputs(row, files, args)
-                report = experiment(paths[name], args.output / name, args, evidence=evidence, client=client,
-                                    reference=references.get(name),
-                                    replay_dir=args.replay_from / name if args.replay_from else None)
-                record = summary(row, report)
-        except (ValueError, OSError, BadZipFile) as exc:
-            record.update(status='ERROR', diagnostic=str(exc))
-        results.append(record)
-        write_batch(args.output, results, scope, args.checkpoints)
-        print(f"{name}: {record['status']}", flush=True)
-    return int(any(r['status'] in ('ERROR', 'VALIDATION_FAILED', 'PARTIAL', 'MISSING_INPUT') for r in results))
+    tasks = ((r, paths.get(r['instance']), args, client, references.get(r['instance'])) for r in rows)
+    finished = {}
+    metadata = dict(jobs=args.jobs, workers=args.workers, selected=[r['instance'] for r in rows],
+                    reuse_from=args.reuse_from)
+    # Persist the selection even if interrupted while every worker is still running.
+    write_batch(args.output, [], scope, args.checkpoints, **metadata)
+    if args.jobs > 1:
+        print(f'并行批次 · 最多 {min(args.jobs, len(rows))} 个算例同时运行 · 每组 {args.workers} 个线程', flush=True)
+    with closing(_cases(tasks, args.jobs)) as cases:
+        for index, record in cases:
+            finished[index] = record
+            # Completion order can differ from the selection, even for a partial report.
+            ordered = [finished[i] for i in sorted(finished)]
+            write_batch(args.output, ordered, scope, args.checkpoints, **metadata)
+            print(f"{record['instance']}: {record['status']}", flush=True)
+    return int(any(r['status'] in ('ERROR', 'VALIDATION_FAILED', 'PARTIAL', 'MISSING_INPUT')
+                   for r in finished.values()))
 
 
 def main():
     args = interface().parse_args()
     try:
         return execute(args)
+    except KeyboardInterrupt:
+        print('mip_to_cp: 实验已中止', file=sys.stderr)
+        return 130
     except (ValueError, OSError, BadZipFile) as exc:
         print(f'mip_to_cp: {exc}', file=sys.stderr)
         return 2

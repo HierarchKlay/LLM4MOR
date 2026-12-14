@@ -58,6 +58,23 @@ bash ~/Work/LLM4MOR/scripts/ubuntu.sh prepare
 
 提交算例前，可在「模型连接」点「测试连接」。测试只发送固定短消息，可能计费。点「复制脱敏诊断」可以分享状态、耗时与解析位置。详见[连接诊断与排查](architecture.md#10-网页-api-诊断与排查)。
 
+## 在办公机上试跑并行与复用
+
+下列两条命令只用内置数据，无需 API。第一条并行跑 3 个合成算例的 A/B，最多同时跑 2 例。第二条选择同样的题，沿用前一次的基线，使用随库候选求解 C。每次重新试跑都要换新输出目录，并同步调整第二条的 `--reuse-from`。
+
+```bash
+bash ~/Work/LLM4MOR/scripts/ubuntu.sh batch example/mip_to_cp/toy/index.csv example/mip_to_cp/toy \
+  --scope collection --limit 3 --jobs 2 --workers 1 --output runs/toy-baselines
+
+bash ~/Work/LLM4MOR/scripts/ubuntu.sh batch example/mip_to_cp/toy/index.csv example/mip_to_cp/toy \
+  --scope collection --limit 3 --jobs 2 --workers 1 --reuse-from runs/toy-baselines \
+  --candidate example/mip_to_cp/feasible_set.json --output runs/toy-reuse
+```
+
+打开网页的「实验记录 → toy-reuse」，检查 A、B 是否标记为复用，或查 `runs/toy-reuse/batch.json` 的 `reused_counts`，预期 A、B 各 3 例。
+
+正式在线试跑可先用「并行算例数 2、每例线程数 1」。高级设置中，临时 API 故障默认自动重试 3 次。若故障持续到该例失败，重开批次时只勾选失败项，在「复用历史基线（A / B）」选择上次记录，兼容的 A、B 无需再求解。[操作步骤与计时口径](mip-to-cp.md#batch-controls)
+
 ## 后续从 Mac 更新程序
 
 在联网的 Mac 上进入同一分支的 Git 仓库，执行下面三行。

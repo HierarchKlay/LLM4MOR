@@ -22,7 +22,9 @@ from .benchmark import PAIRS, compare_batch, select_cases
 from .catalog import SUBTIERS, TOY_INDEX, catalog_rows, select_rows
 from .connection import diagnose, invalid_settings
 from .experiment import save_json
+from .parallel import _stop_tree
 from .prepare import preferred_models
+from .protocol import logical_cpus
 from .solver_stats import solver_stats
 from .trace import read_trace
 
@@ -116,47 +118,10 @@ def _solver_measures(directory, row, keys):
             if type(value) in (int, float) and math.isfinite(value) and value >= 0:
                 values[name] = value
         groups[key] = values
-    return dict(instance=row['instance'], tier=row.get('subtier') or row.get('tier'), groups=groups)
-
-
-def _stop_tree(process):
-    """The MiniZinc driver may own its own session, separate from the CLI."""
-    if process.poll() is not None:
-        return
-    if os.name == 'nt':
-        subprocess.run(['taskkill', '/F', '/T', '/PID', str(process.pid)], capture_output=True)
-        return
-    # Freeze the CLI and every child before looking up the next generation.
-    # No new solver can start between enumeration and termination.
-    children = []
-    pending = [process.pid]
-    try:
-        while pending:
-            pid = pending.pop()
-            try:
-                os.kill(pid, signal.SIGSTOP)
-            except ProcessLookupError:
-                continue
-            children.append(pid)
-            child_lists = list(Path(f'/proc/{pid}/task').glob('*/children'))
-            if child_lists:
-                for child_list in child_lists:
-                    try:
-                        pending.extend(map(int, child_list.read_text().split()))
-                    except FileNotFoundError:
-                        continue
-            else:
-                ps = subprocess.run(['ps', '-Ao', 'pid=,ppid='], text=True, capture_output=True)
-                for line in ps.stdout.splitlines():
-                    child, parent = line.split()
-                    if int(parent) == pid:
-                        pending.append(int(child))
-    finally:
-        for pid in reversed(children):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+    origins = {k: (row[k].get('reused_from') or {}) for k in groups}
+    return dict(instance=row['instance'], tier=row.get('subtier') or row.get('tier'), groups=groups,
+                jobs=(row.get('protocol') or {}).get('jobs', 1),
+                origins={k: {f: v.get(f) for f in ('run_id', 'jobs')} for k, v in origins.items() if v})
 
 
 class Dashboard:
@@ -187,7 +152,7 @@ class Dashboard:
         except ValueError:
             base = ''
         return {**defaults, 'exists': exists, 'tiers': SUBTIERS, 'base_url': base,
-                'native_sat': find_spec('ortools') is not None,
+                'native_sat': find_spec('ortools') is not None, 'logical_cpus': logical_cpus(),
                 'llm_model': os.environ.get('LLM_MODEL', ''),
                 'demo': (self.repository / _DEMO / 'choice.mps').is_file(),
                 'toy': (self.repository / TOY_INDEX).is_file() and
@@ -308,8 +273,25 @@ class Dashboard:
                     previous = replay / _component(name)
                     if previous.is_symlink() or not (previous / 'report.json').is_file():
                         raise ValueError(f'冻结目录缺少 {name} 的实验记录')
+        jobs = params.get('jobs', 1)
+        retries = params.get('llm_retries', 3)
+        if type(jobs) is not int or not 1 <= jobs <= 32:
+            raise ValueError('并行算例数须为 1 至 32 的整数')
+        if type(retries) is not int or not 0 <= retries <= 10:
+            raise ValueError('自动重试次数须为 0 至 10 的整数')
+        if args[0] == 'batch':
+            args.extend(['--jobs', str(jobs)])
+        if mode == 'live':
+            args.extend(['--llm-retries', str(retries)])
         if replay:
             args.extend(['--replay-from', str(replay)])
+        reuse_id = params.get('reuse_from')
+        if reuse_id not in ('', None):
+            reuse = self._run_path(reuse_id)
+            if reuse == output or not any((reuse / f).is_file() and not (reuse / f).is_symlink()
+                                          for f in ('report.json', 'batch.json', 'baselines.json')):
+                raise ValueError('请选择含有求解结果的历史记录')
+            args.extend(['--reuse-from', str(reuse)])
         args.extend(['--output', str(output)])
         for key in (() if demo or params.get('scope') == 'toy' else ('models', 'solu')):
             if key == 'models' and mode != 'live':
@@ -493,10 +475,12 @@ class Dashboard:
             item = {k: row[k] for k in fields if k in row}
             for name in ('A', 'B', 'C'):
                 if name in row:
-                    fields = ('status', 'verification', 'original_objective', 'seconds', 'kind', 'numeric_mode')
+                    fields = ('status', 'verification', 'original_objective', 'seconds', 'kind', 'numeric_mode', 'reused_from')
                     item[name] = {k: row[name][k] for k in fields if k in row[name]}
             rows.append(item)
-        return {**{k:report[k] for k in ('scope','outcomes','primary_comparison','performance') if k in report},
+        overview = ('scope', 'outcomes', 'primary_comparison', 'performance', 'jobs', 'effective_jobs',
+                    'workers', 'planned', 'reused_counts', 'reuse_from')
+        return {**{k: report[k] for k in overview if k in report},
                 'cases': rows, 'compact': True}
 
     def detail(self, run_id, *, include_report=True, compact=False):
@@ -525,11 +509,25 @@ class Dashboard:
             failed |= any(report.get('outcomes', {}).get(s) for s in ('ERROR', 'VALIDATION_FAILED', 'PARTIAL', 'MISSING_INPUT'))
             state = dict(id=run_id, created=path.stat().st_mtime, total=completed, log='',
                          status='failed' if failed else 'completed')
+            if batch.is_file() and report.get('planned', completed) > completed:
+                state.update(status='stopped', total=report['planned'])
         state['completed'] = completed
         if include_report:
             state['report'] = (self._batch_overview(report) if compact and report and 'cases' in report else report)
         else:
             state.pop('log', None)
+            state['supports_reuse'] = False
+            if state['status'] != 'running':
+                if batch.is_file():
+                    state['supports_reuse'] = (
+                        any(row.get('A') or row.get('B') for row in report['cases'])
+                        or any(not f.parent.is_symlink() and not f.is_symlink() and f.is_file()
+                               for f in path.glob('*/baselines.json')))
+                elif single.is_file():
+                    state['supports_reuse'] = any(k in report.get('groups', {}) for k in ('A', 'B'))
+                else:
+                    checkpoint = path / 'baselines.json'
+                    state['supports_reuse'] = checkpoint.is_file() and not checkpoint.is_symlink()
         return state
 
     def history(self):

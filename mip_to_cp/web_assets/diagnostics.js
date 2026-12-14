@@ -92,11 +92,13 @@ function diagnosticPanel(runId, pair, tier='', kind='') {
   }
   function exportCSV(id,keys,rows) {
     const fields=sections.flatMap(s=>Object.keys(s.fields));
-    const lines=[['instance','tier','group',...fields]];
+    const lines=[['instance','tier','group','reused_from','jobs',...fields]];
     for (const row of rows) {
       for (const k of keys) {
         const values=row.groups?.[k]||{};
-        lines.push([row.instance,row.tier,k,...fields.map(f=>valid(values[f])?values[f]:null)]);
+        const origin=row.origins?.[k];
+        lines.push([row.instance,row.tier,k,origin?.run_id,origin?.jobs ?? row.jobs,
+          ...fields.map(f=>valid(values[f])?values[f]:null)]);
       }
     }
     const csv=lines.map(line=>line.map(csvCell).join(',')).join('\r\n');

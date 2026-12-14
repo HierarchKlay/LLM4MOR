@@ -80,9 +80,13 @@
           <div class="engine"><b id="rightKey" class="c">C</b><div>CP-SAT <span id="rightLabel">LLM 重构模型</span></div></div>
           <label id="linearBlock" class="row apart"><span>附加线性 CP 基线（B）</span><input id="linear" class="toggle" type="checkbox" checked></label>
         </div>
-        <div class="grid2">
-          <label>每组时限（秒）<input id="seconds" type="number" required min="1" value="600"></label>
-          <label>线程数<input id="workers" type="number" required min="1" value="1"></label>
+        <div id="budgetSettings">
+          <div class="budget-grid">
+            <label>每组时限（秒）<input id="seconds" type="number" required min="1" value="600"></label>
+            <label>每例线程数<input id="workers" type="number" required min="1" value="1" aria-describedby="jobHint"></label>
+            <label id="jobLabel">并行算例数<input id="jobs" type="number" required min="1" max="32" value="1" aria-describedby="jobHint"></label>
+          </div>
+          <p id="jobHint" aria-live="polite"></p>
         </div>
         <details id="connection">
           <summary><span data-icon="plug"></span>模型连接<span id="connectionState" class="muted"></span></summary>
@@ -112,7 +116,11 @@
           </section>
         </details>
         <details id="advanced">
-          <summary><span data-icon="sliders"></span>高级设置</summary>
+          <summary><span data-icon="sliders"></span>高级设置<span id="reuseState" class="muted"></span></summary>
+          <label><span id="reuseLabel">复用历史基线（A / B）</span><select id="reuseFrom" aria-describedby="reuseHint">
+            <option value="">不复用，重新求解</option>
+          </select></label>
+          <p class="muted" id="reuseHint"></p>
           <div class="grid2">
             <label>随机种子<input type="number" id="seed" min="0" max="2147483647" value="0" required></label>
             <label>CP 搜索<select id="cpSearch"><option value="free">自由搜索</option><option value="default">后端默认</option></select></label>
@@ -124,9 +132,11 @@
           </div>
           <div id="liveFields">
             <div class="grid2">
-              <label>修复次数上限<input type="number" id="repairs" min="0" required value="1"></label>
               <label>请求超时（秒）<input type="number" id="llmTimeout" min="1" required value="180"></label>
+              <label>自动重试次数<input type="number" id="llmRetries" min="0" max="10" required value="3" aria-describedby="retryHint"></label>
             </div>
+            <p id="retryHint">仅在线重构遇到超时等临时故障时重发。重试不占建模修复次数，可能重复计费。设为 0 可关闭。</p>
+            <label>建模修复次数上限<input type="number" id="repairs" min="0" required value="1"></label>
             <label>矩阵上下文<select id="context"><option value="summary">结构摘要与按需查询</option><option value="mps">加 MPS 摘录</option><option value="fzn">加 FlatZinc 摘录</option><option value="both">加 MPS 和 FlatZinc 摘录</option></select></label>
             <label>推理强度<select id="effort"><option value="">模型默认</option><option value="none">关闭 · none</option><option value="low">低 · low</option><option value="medium">中 · medium</option><option value="high">高 · high</option><option value="xhigh">极高 · xhigh</option></select></label>
             <label class="row apart"><span>请求推理摘要</span><input type="checkbox" class="toggle" id="askSummary"></label>

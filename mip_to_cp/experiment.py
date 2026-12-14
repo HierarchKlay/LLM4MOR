@@ -18,8 +18,10 @@ from .lessons import archive_lessons
 from .lookup import lookup
 from .mip_baseline import solve_mip
 from .mps import read_mps, UnsupportedModel
+from .reuse import reuse_baseline
 from .runner import solve
 from .performance import annotate_performance, primary_comparison
+from .prepare import instance_name
 from .protocol import file_hash, frozen_candidate, protocol
 
 
@@ -133,7 +135,7 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
     started = time.monotonic()
     fresh_directory(output)
     groups = {}
-    report = dict(instance=source.name.removesuffix('.gz').removesuffix('.mps'),
+    report = dict(instance=instance_name(source),
                   source=str(source), source_sha256=file_hash(source), groups=groups,
                   protocol=protocol(options),
                   evidence=_evidence_metadata(evidence),
@@ -144,9 +146,18 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
         report['protocol']['system_prompt_sha256'] = hashlib.sha256(SYSTEM.encode('utf-8')).hexdigest()
         report['protocol']['wire_api'] = getattr(client, 'wire_api', None)
 
+    snapshot = output / 'baselines.json'
+
+    def checkpoint():
+        # Interrupted runs may have valid A/B measurements even before C returns.
+        save_json(snapshot, {key: report[key] for key in
+                             ('instance', 'source_sha256', 'dzn_sha256', 'protocol', 'groups')
+                             if key in report})
+
     def finish(status):
         report.update(status=status, elapsed_seconds=round(time.monotonic() - started, 6))
         save_json(output / 'report.json', report)
+        snapshot.unlink(missing_ok=True)
         # Reporting is a one-way sink. Never send a lesson to this or any later request.
         if 'C' in groups:
             try:
@@ -190,19 +201,24 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
         report['input_mode'] = report['replay']['input_mode']
         report['evidence'] = report['replay']['generation_evidence']
     if not options.no_native:
-        stage('A · HiGHS 求解')
         native = output / 'A-native'
         native.mkdir()
-        run = solve_mip(source, native, seconds=options.seconds, workers=options.workers, seed=options.seed)
-        verify_run(run, model, source, native, options.checker, native=True)
+        run = reuse_baseline('A', report, source, native, model, options, verify_run, stage)
+        if run is None:
+            stage('A · HiGHS 求解')
+            run = solve_mip(source, native, seconds=options.seconds, workers=options.workers, seed=options.seed)
+            verify_run(run, model, source, native, options.checker, native=True)
         groups['A'] = run
+        checkpoint()
 
     if not options.skip_linear:
+        target = output / 'B-native' if direct else linear
         if direct:
+            target.mkdir()
+        baseline = reuse_baseline('B', report, source, target, model, options, verify_run, stage)
+        if baseline is None and direct:
             from .native_sat import solve_native_sat
             stage('B · OR-Tools 直接导入 MPS 并求解')
-            target = output / 'B-native'
-            target.mkdir()
             baseline = solve_native_sat(source, target, seconds=options.seconds,
                                         workers=options.workers, seed=options.seed)
             baseline['numeric_mode'] = 'ortools_mip_scaling'
@@ -211,7 +227,7 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
                 baseline.update(status='ERROR', diagnostic='OR-Tools imported a different objective sense '
                                 'or column count from the original MPS', values=None)
             verify_run(baseline, model, source, target, options.checker, native=True)
-        else:
+        elif baseline is None:
             stage('B · 线性 CP 求解')
             baseline = solve(linear, **parameters)
             baseline['model_sha256'] = baseline_model_hash
@@ -222,6 +238,7 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
         if disagreement:
             baseline['contradiction'] = disagreement
         groups['B'] = baseline
+        checkpoint()
 
     if client is not None and options.matrix_context != 'summary':
         preview_started = time.monotonic()

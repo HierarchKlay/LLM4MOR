@@ -1,6 +1,6 @@
 # 用 MIPLIB 测试 MIP → CP 重构
 
-**主实验比较 A 和 C。** 在预先选定的纯整数 MIP 中，有多少算例能让 LLM 生成可回验的 CP 模型，并比 HiGHS 直接求解更快？分别看求解阶段和计入建模开销后的表现。B 用于解释收益来自求解器还是模型改写。
+**主实验比较 A 和 C 的求解墙钟。** 在预先选定的纯整数 MIP 中，有多少算例能让 LLM 生成可回验的 CP 模型，并比 HiGHS 直接求解更快？API 等待与重试计入另列的生成和路线耗时。B 用于解释收益来自求解器还是模型改写。
 
 | 组别 | 输入与求解路径 | 用途 |
 |---|---|---|
@@ -142,6 +142,34 @@ mipcp batch ../data/miplib2017/index/MIPLIB2017_index.csv ../data/miplib2017/ins
 - 可用 `--models-zip` 读取官方模型压缩包，或以 `--evidence-dir` 指定按实例名建立子目录的补充文件。单例 `run` 可用 `--evidence` 传入指定的 LP、AMPL 或说明文件。用 `run` 自动配对 `--models-dir` 或 `--models-zip` 时，须同时提供 `--index`。
 - 只跑 A/B 时省去 `--live` 和 `--skip-linear`。每次实验选择新的输出目录。
 
+<a id="batch-controls"></a>
+
+### 并行、重试与历史基线
+
+| 网页设置 | 命令行与默认值 | 控制范围 |
+|---|---|---|
+| 并行算例数 | `batch --jobs 1`，可选 1–32 | 同时在跑的算例上限，每例内部仍按 A、B、C 顺序处理 |
+| 每例线程数 | `--workers 1` | 每次求解请求的线程数。`--jobs 4 --workers 2` 最多可同时有 4 个求解器，共请求 8 个求解线程 |
+| 高级设置 → 自动重试次数 | `--llm-retries 3`，可选 0–10 | 每次在线模型请求失败后的额外重试次数，填 0 关闭。独立于 `--repairs` 建模修复 |
+| 高级设置 → 复用历史基线（A / B） | `--reuse-from runs/old`，默认关闭 | 指定一份旧单例或批次。按算例、按组检查，缺哪组补跑哪组 |
+
+**上次 C 因断线失败时**，勾选需要补跑的算例，继续用「LLM 重构」，在高级设置中选择旧记录。保留原来的时限、线程数和种子。只关心 A/C 可关闭 B。C 会从第一轮重新生成，已成功的 C 也会重做，因此只选失败项即可。若已有可用候选，选择「复用模型」或 `--replay-from` 会固定候选重新求解 C，仍可独立指定历史 A/B。
+
+例如，已配置模型服务且上次使用上述 `runs/selected-ac` 时，可只补跑其中一例。下例使用与首轮相同的建模附件和参考文件。
+
+```bash
+bash ~/Work/LLM4MOR/scripts/ubuntu.sh batch ../data/miplib2017/index/MIPLIB2017_index.csv ../data/miplib2017/instances \
+  --names academictimetablesmall --models-dir ../data/miplib2017/models \
+  --solu ../data/miplib2017/index/official/miplib2017-v38.solu \
+  --live --skip-linear --llm-retries 3 --reuse-from runs/selected-ac --output runs/retry-ac-01
+```
+
+**并行试跑**可先用 2 例并行、每例 1 线程。等待 API 的算例仍占一个名额。提高并行数前留意峰值内存、磁盘和服务并发限制。若频繁出现 HTTP 429，先降低并行数。正式测速建议统一并行负载、关闭历史复用，最好用冻结候选在同一台机器上串行复测。
+
+超时、断线、临时限流或服务端故障会触发等待与重发。鉴权失败和已识别的额度耗尽需先修正配置或服务状态。重发可能重复计费。遇到持续返回 HTML 或事件流的接口，先用「测试连接」排查。该测试不使用自动重试次数。
+
+在 `batch.json` 查看 `reused_counts`。单例 `report.json` 的 `groups.A.reused_from` 和 `groups.B.reused_from` 标明来源，`baseline_reuse.misses` 说明为什么改为重新求解。历史组保留原实测用时，不能当作这次新测的数据。[兼容条件与回验](architecture.md#53-历史基线何时可复用)
+
 ## 4. 控制 LLM 输入与解映射
 
 默认 `--matrix-context summary` 提供变量族、约束族、稀疏行和非零目标摘要。小型 DZN 可完整展示，超过 12,000 字节时改用摘要。每次生成可追加最多四次原始行列查询，每次最多 12 条，每条可分页查看非零元。C 求解始终读取完整的 `instance.dzn`。
@@ -200,7 +228,7 @@ mipcp run example/mip_to_cp/choice.mps \
 | `prompt.json`、`prompt-2.json` 等 | 各次请求的消息，含当次已有的查询历史 |
 | `query-1.txt` 等、`reply.txt` | 主动查询请求和模型返回的最终文本 |
 | `classification.json`、`candidate.mzn` | 通过格式检查的声明、说明和模型 |
-| `calls.json` | 各次调用的耗时、接口、模型、HTTP 尝试次数、Token 用量及可用的公开摘要 |
+| `calls.json` | 各次调用的耗时、接口、模型、HTTP 尝试次数、重试次数与等待过程、Token 用量及可用的公开摘要 |
 
 调用耗时包含接口往返与底层重试，不含本地查询、编译和求解。缓存 Token 已计入输入，推理 Token 已计入输出，无需重复相加。缺失值表示服务未提供或日志未记录。旧实验可读已有消息，无法补回未保存的用量或摘要。仅基线和冻结复测没有新请求，复测时请打开最初的在线记录。
 
@@ -212,7 +240,7 @@ mipcp run example/mip_to_cp/choice.mps \
 
 网页将目标值与界显示为小数，悬停可查看原分数，`≈` 表示近似显示。例如 `choice` 的目标是 `2.5`，报告中保留 `5/2`。这只改变显示，不影响回验或配对。
 
-批量记录优先展示 A/C 对照。需要辅助结果时勾选「显示 B 组」，展开「A / C 用时对照与分时统计」查看不同时间预算下的表现。仅跑 A/B 时直接展示这两组。
+批量记录优先展示 A/C 对照。需要辅助结果时勾选「显示 B 组」，展开「A / C 用时对照与分时统计」查看不同时间预算下的表现。仅跑 A/B 时直接展示这两组。单例默认对比 A 与 C 最后一轮的求解用时，展开「生成与路线耗时」可检查模型请求和重试带来的额外开销。
 
 展开「性能分析」查看同值证优 SGM、限时截断 SGM、交互式 performance profile 和求解器统计分布。可切换是否计入生成与修复，按优先级和改写类别分组。具体的分母、失败处理和导出说明见[性能分析手册](benchmark-analysis.md)。
 
@@ -220,7 +248,7 @@ mipcp run example/mip_to_cp/choice.mps \
 
 [查看 339 条模拟记录的批量页面截图](images/batch-overview.png)。截图使用 Collection 的算例名称和优先级。图中求解结果与时间均为模拟数据，仅供预览页面。
 
-已有 `runs/academic-live-01` 时，可以冻结当时的重构模型，重新运行 A/B/C 并回验。
+已有 `runs/academic-live-01` 时，可以冻结当时的重构模型，重新运行 A/B/C 并回验。单独指定 `--replay-from` 仍会重跑 A 和 B。若也要沿用原基线，请另加 `--reuse-from runs/academic-live-01`。
 
 ```bash
 mipcp run ../data/miplib2017/instances/academictimetablesmall.mps.gz \

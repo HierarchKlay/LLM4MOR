@@ -115,10 +115,15 @@ def _metadata(calls, index):
         if not isinstance(row, dict) or row.get('call') != index:
             continue
         usage = row.get('usage')
+        retries = row.get('retries')
         return {
             **{k: _text(row.get(k)) for k in ('model', 'status', 'wire_api', 'reasoning_effort',
                                              'reasoning_summary', 'error')},
             'seconds': _number(row.get('seconds')), 'http_attempts': _number(row.get('http_attempts')),
+            'retry_count': _number(row.get('retry_count')),
+            'retry_wait_seconds': _number(row.get('retry_wait_seconds')),
+            'retries': [{'reason': _text(item.get('reason')), 'wait_seconds': _number(item.get('wait_seconds'))}
+                        for item in retries[:10] if isinstance(item, dict)] if isinstance(retries, list) else [],
             'summary_requested': row.get('summary_requested') is True,
             'usage': {k: _number(usage.get(k)) if isinstance(usage, dict) else None for k in _USAGE},
         }

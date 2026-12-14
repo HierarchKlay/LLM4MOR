@@ -34,9 +34,9 @@ const {analysisPanel,initAnalysis}=(()=>{
   function csv(result) {
     const keys=[...result.pair];
     const columns=['instance','tier','kind','source','status','issue','cap_seconds','seed','workers',
-      'generation_seconds','route_seconds'];
+      'generation_seconds','route_seconds','jobs'];
     const fields=['state','status','verification','objective','bound','seconds','ratio','wall_seconds',
-      'limit_seconds','version'];
+      'limit_seconds','version','reused_from','jobs'];
     const rows=[['pair','clock','shift_seconds',...columns,...keys.flatMap(k=>fields.map(f=>k+'_'+f))]];
     for (const item of result.observations) {
       rows.push([result.pair,result.clock,result.shift_seconds,...columns.map(f=>item[f]),

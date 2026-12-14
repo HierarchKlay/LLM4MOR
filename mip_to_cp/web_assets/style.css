@@ -107,9 +107,9 @@ input:not([type=checkbox]),select {height:39px;padding:8px 10px;width:100%;displ
 .finder input[type=search] {margin:0}
 .compare {background:#f7f9fc;border:1px solid #e7edf4;padding:15px 16px;border-radius:10px;font-size:13px}
 .compare strong {font-weight:600}
-#pairTag {font:bold 12px/1.4 monospace;color:#62768e}
+#pairTag {font:bold 12px/1.4 Consolas,"Liberation Mono",monospace;color:#62768e}
 .engine {margin-top:12px;gap:10px;font-weight:600;font-size:14px}
-.engine b {display:inline-grid;place-items:center;width:23px;height:23px;border-radius:6px;font:600 13px/1 Arial}
+.engine b {display:inline-grid;place-items:center;width:23px;height:23px;border-radius:6px;font:600 13px/1 Arial,"Liberation Sans",sans-serif}
 .engine span {color:var(--muted);margin-left:6px;font-size:13px;font-weight:400}
 #linearBlock {border-top:1px solid var(--line);padding-top:14px;margin-top:14px}
 input.toggle {appearance:none;width:32px;height:19px;border-radius:14px;background:#c4ceda;padding:3px}
@@ -117,7 +117,16 @@ input.toggle {appearance:none;width:32px;height:19px;border-radius:14px;backgrou
 .toggle:before {content:"";display:block;width:13px;height:13px;border-radius:50%;background:white}
 .toggle:checked:before {margin-left:auto}
 .grid2 {display:grid;grid-template-columns:1fr 1fr;gap:12px}
-#settings>.grid2 {margin:19px 0 23px}
+#budgetSettings {margin:19px 0}
+.budget-grid {display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:9px}
+.budget-grid label {font-size:12px;display:flex;flex-direction:column;justify-content:end}
+#jobHint,#reuseHint,#retryHint,#reuseState {font-size:12px}
+#jobHint.warning {color:var(--amber)}
+#reuseHint,#retryHint {margin-top:-4px}
+#reuseFrom {text-overflow:ellipsis}
+.history-badge {color:#805011;background:#fff1d8;font-size:11px;padding:2px 5px;border-radius:4px;cursor:help}
+.batch-setup {font-size:13px;overflow-wrap:anywhere}
+.history-note {font-size:13px;margin-top:12px;background:#fff8ed;color:#845111;border-radius:8px;line-height:1.7;padding:10px 12px;overflow-wrap:anywhere}
 details {border-top:1px solid var(--line);font-size:13px}
 details[open] {padding-bottom:18px}
 summary {padding:15px 0;gap:9px;font-weight:550;cursor:pointer;list-style:none;user-select:none}
@@ -171,10 +180,10 @@ dialog label {margin-top:17px}
 aside.card {padding:10px;overflow-y:auto;max-height:75vh}
 #runList button {display:block;text-align:left;width:100%;padding:13px 11px;font-size:13px}
 #runList button.on {background:#ecf7f6}
-.run-id {font-family:monospace;overflow-wrap:anywhere;white-space:normal}
+.run-id {font-family:Consolas,"Liberation Mono",monospace;overflow-wrap:anywhere;white-space:normal}
 #runList .row {margin-top:8px}
 #runList small {font-size:12px}
-.empty {text-align:center;color:var(--muted);padding:48px 8px;white-space:normal}
+.empty {text-align:center;color:var(--muted);padding:48px 8px;white-space:normal;overflow-wrap:anywhere}
 .block {margin-top:22px}
 #info {width:min(820px,95%)}
 #infoBody {overflow-wrap:anywhere}
