@@ -121,6 +121,14 @@
             <option value="">不复用，重新求解</option>
           </select></label>
           <p class="muted" id="reuseHint"></p>
+          <div id="pinBlock" hidden>
+            <label class="row apart"><span>按算例绑定物理核</span><input id="pinCores" class="toggle" type="checkbox" aria-describedby="pinHint"></label>
+            <p id="pinHint" class="muted">同时运行的算例使用不同的同类物理核。内存、带宽和部分缓存仍然共享。</p>
+          </div>
+          <label class="row apart"><span>详细求解日志</span><input id="detailedLogs" class="toggle" type="checkbox" aria-describedby="logHint"></label>
+          <p id="logHint" class="muted">默认保存 HiGHS 和 CP-SAT 日志。开启后增加 HiGHS 开发日志和 CP-SAT 可读文本，可能影响耗时和磁盘占用。</p>
+          <label>相对 gap（%）<input id="relativeGap" type="number" min="0" step="any" value="0" required aria-describedby="gapHint"></label>
+          <p id="gapHint" class="muted">填 0 要求严格证优，填 1 表示 1%。正容差下的求解器最优状态按可行解记录。接近零时两端的相对 gap 定义不同。</p>
           <div class="grid2">
             <label>随机种子<input type="number" id="seed" min="0" max="2147483647" value="0" required></label>
             <label>CP 搜索<select id="cpSearch"><option value="free">自由搜索</option><option value="default">后端默认</option></select></label>
@@ -136,7 +144,8 @@
               <label>自动重试次数<input type="number" id="llmRetries" min="0" max="10" required value="3" aria-describedby="retryHint"></label>
             </div>
             <p id="retryHint">仅在线重构遇到超时等临时故障时重发。重试不占建模修复次数，可能重复计费。设为 0 可关闭。</p>
-            <label>建模修复次数上限<input type="number" id="repairs" min="0" required value="1"></label>
+            <label>建模修复次数上限<input type="number" id="repairs" min="0" required value="1" aria-describedby="repairHint"></label>
+            <p id="repairHint" class="muted">在线实验的首次请求不带其他实验记录。修复会使用本次算例的失败信息，设为 0 可关闭修复。</p>
             <label>矩阵上下文<select id="context"><option value="summary">结构摘要与按需查询</option><option value="mps">加 MPS 摘录</option><option value="fzn">加 FlatZinc 摘录</option><option value="both">加 MPS 和 FlatZinc 摘录</option></select></label>
             <label>推理强度<select id="effort"><option value="">模型默认</option><option value="none">关闭 · none</option><option value="low">低 · low</option><option value="medium">中 · medium</option><option value="high">高 · high</option><option value="xhigh">极高 · xhigh</option></select></label>
             <label class="row apart"><span>请求推理摘要</span><input type="checkbox" class="toggle" id="askSummary"></label>

@@ -38,6 +38,8 @@ def interface():
     batch.add_argument('index', type=Path)
     batch.add_argument('instances', type=Path)
     batch.add_argument('--evidence-dir', type=Path, help='supplemental files under <dir>/<instance>/')
+    batch.add_argument('--pin-cores', action='store_true',
+                       help='Linux: pin each active case to a disjoint set of physical cores of one type')
     batch.add_argument('--jobs', type=int, default=1,
                        help='simultaneous cases (1–32, default 1). Each solver still uses --workers threads')
     for sub in (catalog, batch):
@@ -57,6 +59,10 @@ def interface():
         sub.add_argument('--checker', default=os.environ.get('MIPLIB_SOLCHECKER'), help='MIPLIB solchecker executable')
         sub.add_argument('--minizinc', default=os.environ.get('LLM4MOR_MINIZINC', 'minizinc'))
         sub.add_argument('--seconds', type=float, default=600, help='wall seconds per solver run and separate audit budget (default: 600)')
+        sub.add_argument('--relative-gap', type=float, default=0.0,
+                         help='relative tolerance in [0,1), e.g. 0.01 for 1%%. Positive tolerances are exploratory')
+        sub.add_argument('--detailed-logs', action='store_true',
+                         help='verbose HiGHS developer log and readable CP-SAT logs (extra disk and I/O)')
         sub.add_argument('--workers', type=int, default=1, help='threads requested per solver run')
         sub.add_argument('--seed', type=int, default=0, help='native random seed for each backend')
         sub.add_argument('--cp-search', choices=('free', 'default'), default='free',
@@ -124,7 +130,7 @@ def summary(row, report):
                     'seconds', 'input_seconds', 'read_model_seconds', 'solve_seconds', 'flatten_seconds',
                     'generation_seconds', 'verification_seconds', 'first_solution_seconds', 'performance',
                     'numeric_mode', 'backend', 'solver_status', 'solver_stats', 'attempt',
-                    'version', 'solver_version', 'reused_from')
+                    'version', 'solver_version', 'reused_from', 'gap_termination', 'backend_num_workers')
     for group, run in report['groups'].items():
         result[group] = {key: run[key] for key in group_fields if key in run}
     for left, right in combinations(('A', 'B', 'C'), 2):
@@ -156,6 +162,10 @@ def write_batch(output, results, scope, checkpoints=None, *, jobs=1, workers=1, 
         'jobs': jobs, 'effective_jobs': min(jobs, len(selected)), 'workers': workers,
         'planned': len(selected), 'selected_instances': selected,
         'reuse_from': reuse_from.resolve().name if reuse_from else None,
+        'solver_outcomes': {g: dict(Counter(r[g]['status'] for r in results if g in r and 'status' in r[g]))
+                            for g in ('A', 'B', 'C')},
+        'verified_gap_returns': {g: sum(bool(r.get(g, {}).get('gap_termination')) and r[g].get('verification') == 'PASS'
+                                         for r in results) for g in ('A', 'B', 'C')},
         'reused_counts': {g: sum('reused_from' in r.get(g, {}) for r in results) for g in ('A', 'B')},
         'scope': scope, 'primary_comparison': summarize_primary(results),
         'outcomes': dict(cases), 'by_claim': kinds,
@@ -187,13 +197,13 @@ def _batch_case(row, source, args, client, reference):
     return record
 
 
-def _cases(tasks, jobs):
-    if jobs == 1:
+def _cases(tasks, jobs, slots=None):
+    if jobs == 1 and slots is None:
         for index, task in enumerate(tasks):
             yield index, _batch_case(*task)
     else:
         from .parallel import parallel_cases
-        yield from parallel_cases(tasks, jobs)
+        yield from parallel_cases(tasks, jobs, slots=slots)
 
 
 def execute(args):
@@ -217,6 +227,8 @@ def execute(args):
     if (args.workers < 1 or not math.isfinite(args.seconds) or args.seconds <= 0 or args.repairs < 0
             or args.audit_limit < 0 or not math.isfinite(args.llm_timeout) or args.llm_timeout <= 0):
         raise ValueError('Invalid worker count, time limit, audit limit or repair count')
+    if not 0 <= args.relative_gap < 1:
+        raise ValueError('--relative-gap must be in [0, 1), e.g. 0.01 for 1%')
     if not 0 <= args.seed <= 2147483647:
         raise ValueError('--seed must be between 0 and 2147483647')
     if not 0 <= args.llm_retries <= 10:
@@ -291,6 +303,11 @@ def execute(args):
                 paths[name] = path
     # The toy index is read in full, but never label synthetic results as MIPLIB.
     scope = 'toy' if args.index.resolve() == Path(__file__).resolve().parents[1] / TOY_INDEX else args.scope
+    slots = None
+    if args.pin_cores:
+        from .affinity import cpu_slots
+        slots = cpu_slots(min(args.jobs, len(rows)), args.workers)
+        print(f'按物理核分配 CPU · {slots}', flush=True)
     fresh_directory(args.output)
     tasks = ((r, paths.get(r['instance']), args, client, references.get(r['instance'])) for r in rows)
     finished = {}
@@ -300,7 +317,7 @@ def execute(args):
     write_batch(args.output, [], scope, args.checkpoints, **metadata)
     if args.jobs > 1:
         print(f'并行批次 · 最多 {min(args.jobs, len(rows))} 个算例同时运行 · 每组 {args.workers} 个线程', flush=True)
-    with closing(_cases(tasks, args.jobs)) as cases:
+    with closing(_cases(tasks, args.jobs, slots)) as cases:
         for index, record in cases:
             finished[index] = record
             # Completion order can differ from the selection, even for a partial report.

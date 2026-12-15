@@ -6,7 +6,7 @@ const {analysisPanel,initAnalysis}=(()=>{
   const pct=(n,total)=>total?(n*100/total).toFixed(1)+'%':'—';
   const option=(key,name)=>`<option value="${escapeHTML(key)}">${escapeHTML(name)}</option>`;
   const kindLabels={feasible_set:'可行集等价',optimality_only:'仅保最优'};
-  const causeLabels={objective_conflict:'最优目标冲突',missing_time:'达标用时缺失',
+  const causeLabels={positive_gap:'相对 gap 非零',objective_conflict:'最优目标冲突',missing_time:'达标用时缺失',
     different_limits:'组间时限不同',no_checkpoint:'缺少完整末截点'};
   function analysisPanel(runId,rows) {
     const pairs=['AC','AB','BC'].filter(pair=>[...pair].every(k=>rows.some(r=>r[k])));
@@ -81,6 +81,7 @@ const {analysisPanel,initAnalysis}=(()=>{
     else if (r.total===1) warnings.push('当前只有 1 例，曲线仅供检查流程。');
     if (r.total && !r.matched) warnings.push('没有双方同值证优的可计时配对。');
     if (r.mixed_limits) warnings.push('存在不同的时限，已停用合并截断统计。');
+    if (r.issues.positive_gap) warnings.push('正容差实验不参加严格证优排名，也不会按超时计入截断统计。');
     if (r.issues.objective_conflict) warnings.push(`${r.issues.objective_conflict} 例最优目标冲突，双方均未排名。`);
     if (r.issues.missing_time || r.issues.no_checkpoint || r.issues.different_limits)
       warnings.push('有记录的计时或预算不完整，请查看样本口径。');

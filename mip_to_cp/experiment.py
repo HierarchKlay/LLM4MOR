@@ -182,6 +182,9 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
     report['read_seconds'] = round(time.monotonic() - read_start, 6)
     parameters = dict(minizinc=options.minizinc, solver='cp-sat', seconds=options.seconds, workers=options.workers,
                       seed=options.seed, cp_search=options.cp_search)
+    # Keep independent mathematical audits at zero gap even for exploratory solves.
+    solver_options = dict(relative_gap=report['protocol']['relative_gap_limit'],
+                          detailed_logs=report['protocol']['detailed_logs'])
     linear = output / 'B-linear'
     report['translation_seconds'] = 0.0
     if prepare_cp:
@@ -206,7 +209,8 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
         run = reuse_baseline('A', report, source, native, model, options, verify_run, stage)
         if run is None:
             stage('A · HiGHS 求解')
-            run = solve_mip(source, native, seconds=options.seconds, workers=options.workers, seed=options.seed)
+            run = solve_mip(source, native, seconds=options.seconds, workers=options.workers,
+                            seed=options.seed, **solver_options)
             verify_run(run, model, source, native, options.checker, native=True)
         groups['A'] = run
         checkpoint()
@@ -220,7 +224,7 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
             from .native_sat import solve_native_sat
             stage('B · OR-Tools 直接导入 MPS 并求解')
             baseline = solve_native_sat(source, target, seconds=options.seconds,
-                                        workers=options.workers, seed=options.seed)
+                                        workers=options.workers, seed=options.seed, **solver_options)
             baseline['numeric_mode'] = 'ortools_mip_scaling'
             if (baseline.get('model_sense') not in (None, model.sense) or
                     baseline.get('model_columns') not in (None, len(model.names))):
@@ -229,7 +233,7 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
             verify_run(baseline, model, source, target, options.checker, native=True)
         elif baseline is None:
             stage('B · 线性 CP 求解')
-            baseline = solve(linear, **parameters)
+            baseline = solve(linear, **parameters, **solver_options)
             baseline['model_sha256'] = baseline_model_hash
             if (linear / 'model.fzn').is_file():
                 baseline['fzn_sha256'] = file_hash(linear / 'model.fzn')
@@ -282,7 +286,7 @@ def experiment(source: Path, output: Path, options, *, evidence: dict, client=No
                 shutil.copyfile(target / 'model.mzn', trial / 'model.mzn')
                 shutil.copyfile(target / 'instance.dzn', trial / 'instance.dzn')
                 stage(f'C · 第 {number} 轮 CP-SAT 求解')
-                run = solve(trial, **parameters)
+                run = solve(trial, **parameters, **solver_options)
                 model_hash = file_hash(trial / 'model.mzn')
                 run.update(metadata, generation_seconds=generation, candidate_preparation_seconds=preparation,
                            directory=str(trial.relative_to(output)), model_sha256=model_hash,

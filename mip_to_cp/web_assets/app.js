@@ -71,8 +71,11 @@ function sourceLabels(row) {
 }
 function updateBudget() {
   const demo=state.scope==='demo';
-  $('jobLabel').hidden=$('jobs').disabled=demo;
-  const requested=demo?1:Number($('jobs').value);
+  const single=demo || (state.mode==='replay' && state.singleReplay);
+  $('jobLabel').hidden=$('jobs').disabled=Boolean(single);
+  $('pinBlock').hidden=$('pinCores').disabled=Boolean(single) || !state.config?.can_pin_cores;
+  const pinned=!$('pinCores').disabled && $('pinCores').checked;
+  const requested=single?1:Number($('jobs').value);
   const jobs=Math.min(requested,state.selected.size || requested);
   const workers=Number($('workers').value);
   const cpus=state.config?.logical_cpus;
@@ -88,6 +91,7 @@ function updateBudget() {
   hint.textContent=`最多 ${jobs} 例 × ${fmt(workers)} 线程 = ${fmt(total)} 线程` +
     (cpus>0?` · 可用 ${fmt(cpus)} 个逻辑 CPU`:'') +
     (overloaded?'。线程数超出可用 CPU，建议降低并行数或每例线程数。':
+     pinned?'。使用同类物理核，仍共享内存和带宽。':
      jobs>1?'。并行时会共享 CPU 和内存，正式计时建议串行。':'');
 }
 function updateReuseHint() {
@@ -104,6 +108,12 @@ function resetReuse() {
   updateReuseHint();
 }
 for (const id of ['jobs','workers']) $(id).oninput=updateBudget;
+$('pinCores').onchange=updateBudget;
+$('relativeGap').oninput=()=>{
+  const percent=Number($('relativeGap').value);
+  $('relativeGap').setCustomValidity(percent>=100?'相对 gap 必须小于 100%。':'');
+  $('gapHint').classList.toggle('warning',percent>0);
+};
 $('reuseFrom').onchange=updateReuseHint;
 function counts() {
   const size = state.selected.size;
@@ -164,6 +174,7 @@ async function loadCatalog() {
     $('search').value = '';
   } else if (state.savedBudget) {
     for (const [id,value] of Object.entries(state.savedBudget)) $(id).value=value;
+    $('relativeGap').oninput();
     state.savedBudget=null;
   }
   state.rows = [];
@@ -236,11 +247,13 @@ $('scope').onclick = event => {
   loadCatalog();
 };
 $('demoDefaults').onclick = () => {
-  state.savedBudget ??= Object.fromEntries(['seconds','workers','audit','checkpoints'].map(k=>[k,$(k).value]));
+  state.savedBudget ??= Object.fromEntries(['seconds','workers','audit','checkpoints','relativeGap'].map(k=>[k,$(k).value]));
   $('seconds').value = '30';
   $('workers').value = '1';
   $('audit').value = '8';
   $('checkpoints').value = '';
+  $('relativeGap').value = '0';
+  $('relativeGap').oninput();
   setSelected(state.rows, true);
 };
 $('search').oninput = () => { state.page = 0; showRows(); };
@@ -295,6 +308,7 @@ function canReplay(row) {
 const runPath = id => 'runs/' + encodeURIComponent(id);
 async function changeReplay() {
   const id = $('replay').value;
+  state.singleReplay=false;
   state.selected.clear();
   counts();
   state.replayNames = new Set();
@@ -302,6 +316,7 @@ async function changeReplay() {
   if (id) {
     const {report} = await api(runPath(id)+'?view=summary');
     if (state.mode !== 'replay' || $('replay').value !== id) return;
+    state.singleReplay=Boolean(report && !Array.isArray(report.cases));
     state.replayNames = new Set(asCases(report).filter(canReplay).map(r=>r.instance));
     $('replayHint').textContent = `本次记录含 ${state.replayNames.size} 个可复用候选，已勾选当前集合内可用的算例。`;
   }
@@ -498,6 +513,8 @@ $('settings').onsubmit = async event => {
   const params = {
     ...state.paths, mode:state.mode, scope:state.scope, names:[...state.selected], checkpoints,
     seconds:Number($('seconds').value), workers:Number($('workers').value), seed:Number($('seed').value),
+    relative_gap:Number($('relativeGap').value)/100, detailed_logs:$('detailedLogs').checked,
+    pin_cores:!$('pinCores').disabled && $('pinCores').checked,
     cp_search:$('cpSearch').value, skip_linear:state.mode!=='baseline' && !$('linear').checked,
     linear_backend:$('backend').disabled?'minizinc':$('backend').value,
     audit_limit:state.mode==='baseline'?0:Number($('audit').value)
@@ -535,6 +552,23 @@ const comparisonText = {
 const statusBadge = status => `<span class="badge ${Object.hasOwn(statusText,status)?status:'stopped'}">${escapeHTML(statusText[status] || status)}</span>`;
 const metric = (name,value) => `<div><span>${escapeHTML(name)}</span><strong>${escapeHTML(value)}</strong></div>`;
 const label = status => escapeHTML(resultText[status] || status || '—');
+const solverLabel = g => g.gap_termination ? '可行（容差模式）' : label(g.status);
+function solverSetup(settings={}) {
+  const parts=[];
+  if (settings.relative_gap_limit!=null) {
+    parts.push('相对 gap ' + Number((100*settings.relative_gap_limit).toPrecision(10)) + '%');
+  }
+  if (settings.pin_cores) {
+    const cpus=settings.assigned_cpus;
+    parts.push(Array.isArray(cpus)?'绑定 CPU '+cpus.map(Number).join(', '):'按物理核绑定');
+  }
+  if (settings.detailed_logs) parts.push('详细求解日志');
+  return parts;
+}
+function toleranceNote(settings) {
+  return settings?.relative_gap_limit>0 ?
+    '<div class="history-note">本次启用相对 gap。求解器按容差报告的最优状态仅记为可行，不计入严格证优配对。目标接近零时，两端的相对 gap 定义可能不同。</div>' : '';
+}
 function renderHistory() {
   $('runList').innerHTML = state.runs.map(run=>`<button data-run="${escapeHTML(run.id)}" class="${state.runId===run.id?'on':''}">
     <span class="run-id">${escapeHTML(run.id)}</span>
@@ -585,7 +619,7 @@ function historyBadge(group) {
   const source=group?.reused_from;
   if (!source) return '';
   const hint=`沿用历史耗时 · ${source.run_id || '历史记录'} · 并行上限 ${fmt(source.jobs || 1)} 例`;
-  return ` <span class="history-badge" title="${escapeHTML(hint)}">历史</span>`;
+  return ` <span class="history-badge${source.different_jobs?' mismatch':''}" title="${escapeHTML(hint)}">${source.different_jobs?'历史 · 并行数不同':'历史'}</span>`;
 }
 function reuseNotes(report) {
   const reuse=report.baseline_reuse;
@@ -596,7 +630,7 @@ function reuseNotes(report) {
     if (source) {
       reused=true;
       const via=source.via && source.via!==source.run_id ? `，经 ${source.via} 复用`:'';
-      lines.push(`${key} 沿用 ${source.run_id || reuse?.run_id} 的结果和耗时（并行上限 ${fmt(source.jobs || 1)} 例${via}）`);
+      lines.push(`${key} 沿用 ${source.run_id || reuse?.run_id} 的结果和耗时（并行上限 ${fmt(source.jobs || 1)} 例${via}）${source.different_jobs?'，与本次并行数不同。':''}`);
     } else if (reuse?.misses?.[key]) lines.push(`${key} 重新求解 · ${reuse.misses[key]}`);
   }
   if (reused) lines.push('历史记录与本次负载可能不同，比较时请核对运行环境。');
@@ -609,7 +643,7 @@ function groupDetail(report) {
   const metrics = keys.map(k=>{
     const group = groups[k];
     const verification = group.verification === 'PASS' ? '通过' : group.verification === 'FAIL' ? '失败' : '无解可验';
-    return [k+historyBadge(group),label(group.status),objectiveCell(group.original_objective),objectiveCell(group.original_bound),
+    return [k+historyBadge(group),solverLabel(group),objectiveCell(group.original_objective),objectiveCell(group.original_bound),
             seconds(group.first_solution_seconds),seconds(group.seconds),verification];
   });
   const points = [...new Set(keys.flatMap(k=>(groups[k].performance?.checkpoints||[]).map(p=>p.seconds)))].sort((a,b)=>a-b);
@@ -623,7 +657,7 @@ function groupDetail(report) {
   const attempts = (report.attempts || []).map((trial,i)=>{
     const description = [trial.mapping,trial.justification].filter(Boolean).join('\n\n');
     const error = trial.failure_reason || trial.verification_error || trial.contradiction || (trial.status==='ERROR' && trial.diagnostic);
-    return `<details><summary>第 ${i+1} 轮 · ${label(trial.status)} ${trial.repair_requested?' · 已反馈修复':''}</summary>
+    return `<details><summary>第 ${i+1} 轮 · ${solverLabel(trial)} ${trial.repair_requested?' · 已反馈修复':''}</summary>
       ${error?`<p class="error">${escapeHTML(error)}</p>`:''}
       <p>${escapeHTML(trial.kind)} · 生成 ${seconds(trial.generation_seconds)} · 求解 ${seconds(trial.seconds)}</p>
       ${trial.model_changed===false?'<p>此轮模型与线性基线的文本相同。</p>':''}
@@ -642,6 +676,8 @@ function groupDetail(report) {
   }).join('');
   return `<h2>${escapeHTML(report.instance)}</h2>
     <p>${label(report.status)} · ${escapeHTML(comparison)} · ${fmt(report.limit_seconds)} s / 组${report.workers!=null?` · 每例 ${fmt(report.workers)} 线程`:''}${report.protocol?.jobs>1?` · 并行上限 ${fmt(report.protocol.jobs)} 例`:''}</p>
+    ${report.protocol?`<p>${escapeHTML(solverSetup(report.protocol).join(' · '))}</p>`:''}
+    ${toleranceNote(report.protocol)}
     ${reuseNotes(report)}
     ${report.diagnostic?`<p class="error">${escapeHTML(report.diagnostic)}</p>`:''}
     <div class="block">${table(['组','求解状态','目标值','界','首解','墙钟','原解回验'],metrics)}</div>
@@ -672,10 +708,12 @@ function drawAggregate(report, rows) {
   const keys = ['A','C','B'].filter(k=>rows.some(row=>row[k]));
   const history=['A','B'].filter(k=>keys.includes(k)).map(k=>[k,rows.filter(row=>row[k]?.reused_from).length]);
   const reused=history.some(([,count])=>count);
+  const mismatches=rows.filter(row=>['A','B'].some(k=>row[k]?.reused_from?.different_jobs)).length;
   const parallel=(report.effective_jobs ?? report.jobs)>1;
   const setup=[];
   if (report.jobs!=null) setup.push(`并行上限 ${fmt(report.effective_jobs ?? report.jobs)} 例`);
   if (report.workers!=null) setup.push(`每例 ${fmt(report.workers)} 线程`);
+  setup.push(...solverSetup(report));
   if (report.reuse_from || reused) setup.push('复用基线 ' + (history.map(([k,count])=>`${k} ${count} 例`).join('、') || '0 例') +
     (report.reuse_from?`（来源 ${report.reuse_from}）`:''));
   const cuts = report.performance?.checkpoints || [];
@@ -686,20 +724,27 @@ function drawAggregate(report, rows) {
     rates.push(['含转换、生成和各轮求解', Number(main.C_route_faster), percent(main.C_route_faster_fraction_of_selected),
       percent(main.C_route_faster_fraction_of_matched)]);
   }
-  const proportions = showAC && paired!=null ? `
+  const proportions = showAC && paired!=null && !report.relative_gap_limit ? `
     ${table(['计时范围','C 更快例数','占已统计算例','占可比配对'],rates)}
     <p>仅比较双方证优、回验通过且目标一致的算例。以最后一轮求解为主，路线用时包含模型请求和重试等待。缺少路线用时的配对不参与第二行比较。</p>
     ${rows.some(row=>row.candidate_source==='frozen_run')?'<p>复用模型时，生成用时计为零。</p>':''}
     ${main.C_unchanged_models?`<p>有 ${Number(main.C_unchanged_models)} 例 C 模型与线性基线的文本相同。</p>`:''}` : '';
   const reviewCount = rows.filter(needsReview).length;
-  const metrics = showAC && paired!=null ?
+  const infCounts = keys.map(k=>[k,rows.filter(row=>row[k]?.status==='INFEASIBLE').length]);
+  const infNote = infCounts.some(([,n])=>n) ?
+    '<p>求解器报告不可行 · '+infCounts.map(([k,n])=>k+' '+n+' 例').join('，')+'。单列统计，不计入同值证优配对。</p>' : '';
+  const metrics = report.relative_gap_limit>0 ?
+    keys.map(k=>metric(k+' · 容差返回且回验通过',rows.filter(row=>row[k]?.gap_termination && row[k]?.verification==='PASS').length)).join('') :
+    showAC && paired!=null ?
     `${metric('同值证优配对',paired)}${metric('C 求解更快',outcomes.C_faster||0)}${metric('仅 C 证优',outcomes.C_only_optimal||0)}${metric('仅 A 证优',outcomes.A_only_optimal||0)}` :
     keys.map(k=>metric(`${k} · 最终回验通过`,rows.filter(row=>row[k]?.verification==='PASS').length)).join('');
   const tiers=[...new Set(rows.map(row=>row.subtier||row.tier).filter(Boolean))].sort();
   const filters = showAC ? ['C_faster','A_faster','tie','C_only_optimal','A_only_optimal','neither_optimal','excluded','unavailable'] : [];
   return `${setup.length?`<p class="batch-setup">${escapeHTML(setup.join(' · '))}</p>`:''}
-    ${parallel || reused?`<div class="history-note">${reused?'标记为「历史」的组沿用原始耗时。':''}${parallel?'并行运行会共享 CPU 和内存。':''}运行负载可能不同，正式计时建议关闭复用并串行复测。</div>`:''}
+    ${toleranceNote(report)}
+    ${parallel || reused?`<div class="history-note">${mismatches?`<strong>有 ${mismatches} 例复用了不同并行数下的结果。</strong>`:''}${reused?'标记为「历史」的组沿用原始耗时。':''}${parallel?(report.pin_cores?'绑定物理核后仍共享内存和带宽。':'并行运行会共享 CPU 和内存。'):''}运行负载可能不同，正式计时建议关闭复用并串行复测。</div>`:''}
     <div class="stats block">${metrics}${metric('需检查',reviewCount)}</div>
+    ${infNote}
     ${analysisPanel(state.runId,rows)}
     ${proportions || cuts.length ? `<details id="compareDetails"><summary>${proportions?'A / C 用时对照与分时统计':'分时统计'}</summary>
       ${proportions}
@@ -770,7 +815,7 @@ function initBatch(rows, saved) {
         escapeHTML(row.subtier||row.tier||'—'),...shown.map(k=>{
           const g=row[k];
           if (!g) return '—';
-          const status=g.verification==='FAIL'?'<span class="error">回验失败</span>':label(g.status);
+          const status=g.verification==='FAIL'?'<span class="error">回验失败</span>':solverLabel(g);
           const obj=g.original_objective==null?'':`<small>目标 ${objectiveCell(g.original_objective)}</small>`;
           return `${status} · ${seconds(g.seconds)}${historyBadge(g)}${obj}`;
         }),

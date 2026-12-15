@@ -1,6 +1,7 @@
 """Run an emitted MiniZinc model with the installed OR-Tools CP-SAT backend."""
 
 from bisect import bisect_left
+from contextlib import nullcontext
 from functools import lru_cache
 import json
 import math
@@ -48,7 +49,21 @@ def _driver_version(binary, timeout):
         return None
 
 
-def _read_events(path, result, timed_out, file_observations=()):
+def _check_workers(result, requested):
+    """Verify CP-SAT's final parameters, when available, in either frontend."""
+    match = re.search(r'(?:^|\s)num_(?:search_)?workers:\s*(\d+)\b',
+                      result.get('backend_parameters', ''))
+    # No Parameters line is normal if flattening failed or timed out.
+    if match:
+        actual = int(match[1])
+        result['backend_num_workers'] = actual
+        if actual != requested:
+            result.update(status='ERROR', progress_complete=False, values=None,
+                          diagnostic=f'CP-SAT used {actual} workers, requested {requested}')
+            result.pop('proof_seconds', None)
+
+
+def _read_events(path, result, timed_out, file_observations=(), *, log=None):
     """MiniZinc timestamps include flattening. Never substitute the backend search clock."""
     counters = CPStats()
     result['solver_stats'] = counters.values
@@ -116,6 +131,10 @@ def _read_events(path, result, timed_out, file_observations=()):
             elif kind == 'comment':
                 # Preserve the backend's actual portfolio and presolve overrides, which
                 # depend on its version and worker count. The complete raw log is saved.
+                if log is not None:
+                    # Only solver comments, never the potentially huge solution vectors.
+                    for line_text in event.get('comment', '').splitlines():
+                        log.write(line_text.removeprefix('%% ') + '\n')
                 comment = event.get('comment', '').strip().removeprefix('%% ').strip()
                 if comment.startswith('Parameters: '):
                     result['backend_parameters'] = comment.removeprefix('Parameters: ')
@@ -153,7 +172,8 @@ def _read_events(path, result, timed_out, file_observations=()):
 
 
 def solve(directory: Path, *, minizinc: str, solver: str, seconds: float, workers: int,
-          seed: int = 0, cp_search: str = 'free', deadline=None) -> dict:
+          seed: int = 0, cp_search: str = 'free', deadline=None,
+          relative_gap: float = 0.0, detailed_logs: bool = False) -> dict:
     """The primary clock covers the MiniZinc command, including flattening and search."""
     directory = Path(directory).resolve()
     result = dict(status='ERROR', values=None, objective=None, seconds=0.0, bound=None,
@@ -164,6 +184,9 @@ def solve(directory: Path, *, minizinc: str, solver: str, seconds: float, worker
         return result
     if type(seed) is not int or not 0 <= seed <= 2147483647 or cp_search not in ('free', 'default'):
         result['diagnostic'] = 'Invalid CP-SAT seed or search mode'
+        return result
+    if type(relative_gap) not in (float, int) or not 0 <= relative_gap < 1 or type(detailed_logs) is not bool:
+        result['diagnostic'] = 'Expected relative_gap in [0, 1) and boolean detailed_logs'
         return result
     binary = os.fspath(minizinc)
     binary = shutil.which(binary) or binary
@@ -195,10 +218,12 @@ def solve(directory: Path, *, minizinc: str, solver: str, seconds: float, worker
             result.update(status='UNKNOWN', diagnostic='Wall time limit reached during solver discovery')
             return result
     limit_ms = math.ceil(seconds * 1000)
-    # fzn-cp-sat merges this text proto into the actual SatParameters. Its -r
-    # front-end switch alone does not propagate the seed in all backend versions.
-    params = (f'--params=random_seed:{seed},absolute_gap_limit:0,relative_gap_limit:0,'
-              'log_search_progress:true')
+    # fzn-cp-sat 9.15 promotes -p 2..7 to 8 before merging this text proto.
+    # Set both -p and num_workers to enforce the benchmark's actual worker count.
+    params = (f'--params=random_seed:{seed},absolute_gap_limit:0,relative_gap_limit:{relative_gap or 0},'
+              f'log_search_progress:true,num_workers:{workers}')
+    if detailed_logs:
+        params += ',log_subsolver_statistics:true'
     command = [binary, '--solver', config['id'], '--json-stream', '--output-mode', 'json',
                '--output-objective', '--output-time', '--statistics', '-i', '-p', str(workers)]
     if cp_search == 'free':
@@ -207,7 +232,8 @@ def solve(directory: Path, *, minizinc: str, solver: str, seconds: float, worker
                     '--fzn', flat.name, 'model.mzn', 'instance.dzn'])
     result['command'] = command
     result['applied_options'] = dict(cp_search=cp_search, num_workers=workers, random_seed=seed,
-                                     relative_gap_limit=0, absolute_gap_limit=0, time_limit_ms=limit_ms)
+                                     relative_gap_limit=relative_gap, absolute_gap_limit=0, time_limit_ms=limit_ms,
+                                     log_search_progress=True, log_subsolver_statistics=detailed_logs)
     result['progress_time_sources'] = {
         'solution_and_proof': 'MiniZinc --output-time, seconds including flattening',
         'bound': 'complete line observed in transcript, timestamped envelope, or end of command',
@@ -244,7 +270,10 @@ def solve(directory: Path, *, minizinc: str, solver: str, seconds: float, worker
                         observations.append((size, time.monotonic() - start))
         # Stop before processing the retained transcript and verifying any assignment.
         result['seconds'] = time.monotonic() - start
-        status, errors = _read_events(transcript, result, timed_out, observations)
+        with ((directory / 'solver.log').open('w', encoding='utf-8', errors='replace')
+              if detailed_logs else nullcontext()) as log:
+            status, errors = _read_events(transcript, result, timed_out, observations, log=log)
+        result['solver_status'] = status
         if errors:
             result['diagnostic'] = '\n'.join(errors)
         elif process.returncode and not timed_out:
@@ -253,7 +282,13 @@ def solve(directory: Path, *, minizinc: str, solver: str, seconds: float, worker
                 detail = stream.read().decode(errors='replace').strip()
             result['diagnostic'] = detail or f'MiniZinc exited with code {process.returncode}'
         elif status == 'OPTIMAL_SOLUTION' and result['values'] is not None:
-            result.update(status='OPTIMAL', bound=result['objective'])
+            if relative_gap:
+                # CP-SAT also returns OPTIMAL when the tolerance is met. Preserve
+                # the reported bound (possibly missing), never invent a proof.
+                result.update(status='FEASIBLE', gap_termination=True)
+                result.pop('proof_seconds', None)
+            else:
+                result.update(status='OPTIMAL', bound=result['objective'])
         elif status == 'UNSATISFIABLE' and result['values'] is None:
             result['status'] = 'INFEASIBLE'
         elif status in (None, 'UNKNOWN', 'SATISFIED', 'ALL_SOLUTIONS'):
@@ -263,6 +298,7 @@ def solve(directory: Path, *, minizinc: str, solver: str, seconds: float, worker
                                         'Search ended without a proof')
         else:
             result['diagnostic'] = f'Unexpected MiniZinc status or missing solution: {status!r}'
+        _check_workers(result, workers)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         result['diagnostic'] = str(error)
     finally:

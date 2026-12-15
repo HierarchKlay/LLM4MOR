@@ -68,9 +68,12 @@ def _collect(result, model, solver):
     if bound is not None:
         point['bound'] = bound
     result.update(status=name, values=values, objective=objective, bound=bound, progress=[point])
+    if name == 'OPTIMAL' and result['applied_options'].get('relative_gap_limit', 0) > 0:
+        # A tolerance-qualified optimum is not an exact optimality certificate.
+        result.update(status='FEASIBLE', gap_termination=True)
 
 
-def _worker(source, seconds, workers, seed):
+def _worker(source, seconds, workers, seed, relative_gap=0.0, detailed_logs=False):
     result = _empty()
     try:
         import ortools
@@ -98,7 +101,8 @@ def _worker(source, seconds, workers, seed):
                       objective_offset=model.objective_offset())
         _validate_input(model, source)
         params = SatParameters(num_workers=workers, random_seed=seed, absolute_gap_limit=0.0,
-                               relative_gap_limit=0.0, log_search_progress=True, log_to_stdout=True)
+                               relative_gap_limit=relative_gap, log_search_progress=True, log_to_stdout=True,
+                               log_subsolver_statistics=detailed_logs)
         solver.set_solver_specific_parameters(str(params))
         solver.enable_output(True)
         remaining = seconds - (time.perf_counter() - started)
@@ -107,11 +111,11 @@ def _worker(source, seconds, workers, seed):
             return result
         solver.set_time_limit_in_seconds(remaining)
         result['applied_options'] = dict(num_workers=workers, random_seed=seed, max_time_in_seconds=remaining,
-                                         relative_gap_limit=0.0, absolute_gap_limit=0.0,
+                                         relative_gap_limit=relative_gap, absolute_gap_limit=0.0,
                                          mip_wanted_precision=params.mip_wanted_precision,
                                          mip_drop_tolerance=params.mip_drop_tolerance,
                                          mip_presolve_level=params.mip_presolve_level,
-                                         log_search_progress=True)
+                                         log_search_progress=True, log_subsolver_statistics=detailed_logs)
         search = time.perf_counter()
         solver.solve(model)
     finally:
@@ -125,13 +129,17 @@ def _worker(source, seconds, workers, seed):
     return result
 
 
-def solve_native_sat(path: Path, directory: Path, *, seconds: float, workers: int, seed: int = 0) -> dict:
+def solve_native_sat(path: Path, directory: Path, *, seconds: float, workers: int, seed: int = 0,
+                     relative_gap: float = 0.0, detailed_logs: bool = False) -> dict:
     """Solve the original MPS, delegating floating coefficient handling to OR-Tools."""
     result = _empty()
     if (type(seconds) not in (float, int) or not math.isfinite(seconds) or seconds < 0
             or type(workers) is not int or not 1 <= workers <= 2147483647
             or type(seed) is not int or not 0 <= seed <= 2147483647):
         result['diagnostic'] = 'Invalid wall time, worker count or seed'
+        return result
+    if type(relative_gap) not in (float, int) or not 0 <= relative_gap < 1 or type(detailed_logs) is not bool:
+        result['diagnostic'] = 'Expected relative_gap in [0, 1) and boolean detailed_logs'
         return result
     if importlib.util.find_spec('ortools') is None:
         result.update(status='UNAVAILABLE',
@@ -152,7 +160,7 @@ def solve_native_sat(path: Path, directory: Path, *, seconds: float, workers: in
         with tempfile.TemporaryDirectory(dir=directory) as work:
             target = Path(work) / 'response.json'
             command = [sys.executable, *flags, '-B', str(Path(__file__).resolve()), str(Path(path).resolve()),
-                       str(target), str(seconds), str(workers), str(seed)]
+                       str(target), str(seconds), str(workers), str(seed), str(relative_gap), str(int(detailed_logs))]
             with (directory / 'solver.log').open('wb') as log, (directory / 'solver.stderr').open('wb') as err:
                 process = subprocess.run(command, stdout=log, stderr=err, env=env, timeout=seconds + 15)
             if process.returncode:
@@ -160,7 +168,14 @@ def solve_native_sat(path: Path, directory: Path, *, seconds: float, workers: in
             with target.open(encoding='utf-8') as stream:
                 answer = json.load(stream)
             # The isolated worker runs this file as a script, without a package context.
+            from .runner import _check_workers
             from .solver_stats import solver_stats
+            with (directory / 'solver.log').open('rb') as log:
+                for line in log.read(128 * 1024).splitlines():
+                    if line.startswith(b'Parameters: '):
+                        answer['backend_parameters'] = line[12:].decode('utf-8', errors='replace')
+                        break
+            _check_workers(answer, workers)
             answer['solver_stats'] = solver_stats(answer, directory)
             return answer
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
@@ -169,9 +184,9 @@ def solve_native_sat(path: Path, directory: Path, *, seconds: float, workers: in
 
 
 if __name__ == '__main__':
-    _, original, destination, limit, threads, random_seed = sys.argv
+    _, original, destination, limit, threads, random_seed, gap, detailed = sys.argv
     try:
-        answer = _worker(Path(original), float(limit), int(threads), int(random_seed))
+        answer = _worker(Path(original), float(limit), int(threads), int(random_seed), float(gap), bool(int(detailed)))
     except (OSError, EOFError, ValueError, RuntimeError, TypeError, OverflowError, AttributeError) as error:
         answer = _empty()
         answer['diagnostic'] = str(error)

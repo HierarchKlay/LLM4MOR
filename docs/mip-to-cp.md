@@ -150,6 +150,9 @@ mipcp batch ../data/miplib2017/index/MIPLIB2017_index.csv ../data/miplib2017/ins
 |---|---|---|
 | 并行算例数 | `batch --jobs 1`，可选 1–32 | 同时在跑的算例上限，每例内部仍按 A、B、C 顺序处理 |
 | 每例线程数 | `--workers 1` | 每次求解请求的线程数。`--jobs 4 --workers 2` 最多可同时有 4 个求解器，共请求 8 个求解线程 |
+| 高级设置 → 按算例绑定物理核 | `batch --pin-cores`，默认关闭 | Linux 下尽可能选同类核心，分配不重叠的 CPU 掩码。核心数不足或缺少必要拓扑时终止并提示 |
+| 高级设置 → 相对 gap（%） | `--relative-gap 0`，命令行填比例 | 网页填 1 对应命令行 0.01。正容差实验用于探索，不参与严格证优排名 |
+| 高级设置 → 详细求解日志 | `--detailed-logs`，默认关闭 | 调查预处理、界、首解和搜索过程。详细模式会增加输出和 I/O |
 | 高级设置 → 自动重试次数 | `--llm-retries 3`，可选 0–10 | 每次在线模型请求失败后的额外重试次数，填 0 关闭。独立于 `--repairs` 建模修复 |
 | 高级设置 → 复用历史基线（A / B） | `--reuse-from runs/old`，默认关闭 | 指定一份旧单例或批次。按算例、按组检查，缺哪组补跑哪组 |
 
@@ -264,10 +267,18 @@ mipcp run ../data/miplib2017/instances/academictimetablesmall.mps.gz \
 | `--seconds 600` | 每次求解独立计墙钟。A 包含准备与读取 MPS，默认 B 和 C 包含 MiniZinc 展平与 CP-SAT 搜索，原生 B 包含 MPS 导入与 SAT 求解。每轮修复后重新求解，计入 C 的累计成本。 |
 | `--workers 1` | 设置 HiGHS 线程和 CP-SAT worker 上限。实际 CPU 占用和峰值内存可能不同。 |
 | `--seed 0` | 两端采用同一数值，随机过程各自由求解器控制。正式实验可预先指定 0、1、2 等种子分别运行，同一实例使用相同候选。 |
-| `--cp-search free` | 仅用于 MiniZinc 入口，允许 CP-SAT 自选搜索。用 `--cp-search default` 对照后端默认搜索。两端的相对和绝对最优间隙均设为 0，各自使用自身的数值容差。 |
+| `--cp-search free` | 仅用于 MiniZinc 入口，允许 CP-SAT 自选搜索。用 `--cp-search default` 对照后端默认搜索。两端的相对和绝对最优间隙默认均为 0，各自使用自身的数值容差。 |
 | `--checkpoints 60 300 600` | 同一次运行内提取多个时间点的结果。默认仅保留不超过预算的截点，始终纳入预算终点。 |
 
 原生 B 使用的接口没有带时间戳的中间解回调。首解时间留空，只记录求解结束时的结果，日志位于 `B-native/solver.log`。
+
+### 日志、容差和算例隔离
+
+- **日志**。A 将原生输出写入 `A-native/highs.log`。详细模式再设置 `mip_report_level=2`、`mip_min_logging_interval=1`、`log_dev_level=3`。这是最短输出间隔，不能保证每秒一条。B-linear 与 C 的每轮 `run-NNN` 均保存 `solver.jsonl` 和 `solver.stderr`，详细模式增加从求解器注释提取的 `solver.log`。B-native 始终有 `solver.log`。CP-SAT 详细模式启用 `log_subsolver_statistics`，多 worker 时更有用。强制中止后可能没有最终统计。使用旧基线不会生成当时未记录的日志，需要原生轨迹时请关闭复用。
+- **容差**。相对 gap 取值范围为 [0,1)，绝对 gap 固定为 0。A 和 CP 的相对 gap 公式在目标接近零时不同，MiniZinc 还可能使用放大后的目标单位。正容差下若后端返回最优，保留 `solver_status` 和实际界，统一把该次返回记为 `FEASIBLE`、`gap_termination=true`，即使个别实例界已相等。批次 `verified_gap_returns` 只数这种返回中回验通过的次数。详细的 `solver_outcomes` 单列不可行等求解状态。正容差实验不计入证优配对或截断 SGM。独立的小域审计仍用零 gap。
+- **算例隔离**。每次在线重构重新构造首轮消息。单次尝试中的查询沿用当次对话，建模修复只参考同一算例本次实验的失败材料。希望每次只取第一次建模时用 `--repairs 0`。这是独立于网络重试的设置。实验经验只归档。回放固定模型跳过在线生成。
+- **并行与复用**。`batch --pin-cores` 按允许的核集合与 Linux 拓扑给每个并行槽分配物理核，每核只取一个逻辑 CPU。能识别混合架构时优先使用足够的性能核，否则尝试同类能效核。无法辨别核类型时依赖拓扑和容量信息。实际掩码写入 `protocol.assigned_cpus`，子求解器继承。该设置不能隔离物理内存、共享缓存、带宽、功耗及其他程序。绑核批次仅复用同一 CPU 掩码和并行数的结果。普通批次可跨并行数复用，网页会提示差异。
+- **线程核对**。MiniZinc 同时传入 `-p` 和后端 `num_workers`，避免部分版本提升线程数。日志出现 Parameters 时核对 worker 数，不一致时记录错误。实际值见 `backend_num_workers`，缺失表示未能观测。
 
 ### 如何回答“多数算例是否变快”
 

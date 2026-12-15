@@ -66,6 +66,10 @@ def _string(params, field, default=''):
     return value.strip()
 
 
+def _can_pin():
+    return sys.platform.startswith('linux') and hasattr(os, 'sched_setaffinity') and hasattr(os, 'sched_getaffinity')
+
+
 def _reasoning(params):
     effort = _string(params, 'reasoning_effort')
     summary = params.get('reasoning_summary', False)
@@ -153,6 +157,7 @@ class Dashboard:
             base = ''
         return {**defaults, 'exists': exists, 'tiers': SUBTIERS, 'base_url': base,
                 'native_sat': find_spec('ortools') is not None, 'logical_cpus': logical_cpus(),
+                'can_pin_cores': _can_pin(),
                 'llm_model': os.environ.get('LLM_MODEL', ''),
                 'demo': (self.repository / _DEMO / 'choice.mps').is_file(),
                 'toy': (self.repository / TOY_INDEX).is_file() and
@@ -281,6 +286,11 @@ class Dashboard:
             raise ValueError('自动重试次数须为 0 至 10 的整数')
         if args[0] == 'batch':
             args.extend(['--jobs', str(jobs)])
+        pin = params.get('pin_cores', False)
+        if type(pin) is not bool or (pin and (args[0] != 'batch' or not _can_pin())):
+            raise ValueError('仅 Linux 批量实验支持绑定物理核')
+        if pin:
+            args.append('--pin-cores')
         if mode == 'live':
             args.extend(['--llm-retries', str(retries)])
         if replay:
@@ -310,6 +320,9 @@ class Dashboard:
             else:
                 raise ValueError('请选择模型目录或 models.zip')
         args.extend(self._solver_options(params, mode))
+        if pin:
+            from .affinity import cpu_slots
+            cpu_slots(min(jobs, len(names)), params.get('workers', 1))
         env = self._connection(params, mode)
         if mode == 'live':
             args.extend(['--live', '--wire-api', _string(params, 'wire_api', 'chat'),
@@ -349,6 +362,16 @@ class Dashboard:
         if cp_search not in ('free', 'default'):
             raise ValueError('请选择有效的搜索模式')
         args.extend(['--cp-search', cp_search])
+        gap = params.get('relative_gap', 0)
+        if type(gap) not in (float, int) or not 0 <= gap < 1:
+            raise ValueError('相对 gap 须大于等于 0 且小于 100%')
+        if gap:
+            args.extend(['--relative-gap', str(gap)])
+        verbose = params.get('detailed_logs', False)
+        if type(verbose) is not bool:
+            raise ValueError('详细日志设置无效')
+        if verbose:
+            args.append('--detailed-logs')
         for key, default, minimum in (('seconds', 600, 1), ('workers', 1, 1), ('seed', 0, 0),
                                        ('repairs', 1, 0), ('audit_limit', 0, 0), ('llm_timeout', 180, 1)):
             value = params.get(key, default)
@@ -475,12 +498,16 @@ class Dashboard:
             item = {k: row[k] for k in fields if k in row}
             for name in ('A', 'B', 'C'):
                 if name in row:
-                    fields = ('status', 'verification', 'original_objective', 'seconds', 'kind', 'numeric_mode', 'reused_from')
+                    fields = ('status', 'verification', 'original_objective', 'seconds', 'kind',
+                              'numeric_mode', 'reused_from', 'gap_termination')
                     item[name] = {k: row[name][k] for k in fields if k in row[name]}
             rows.append(item)
         overview = ('scope', 'outcomes', 'primary_comparison', 'performance', 'jobs', 'effective_jobs',
                     'workers', 'planned', 'reused_counts', 'reuse_from')
+        common = ('relative_gap_limit', 'detailed_logs', 'pin_cores')
+        protocol = next((r['protocol'] for r in report['cases'] if r.get('protocol')), {})
         return {**{k: report[k] for k in overview if k in report},
+                **{k: protocol[k] for k in common if k in protocol},
                 'cases': rows, 'compact': True}
 
     def detail(self, run_id, *, include_report=True, compact=False):

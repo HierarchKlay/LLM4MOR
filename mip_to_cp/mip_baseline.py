@@ -82,7 +82,8 @@ def _read_input(solver, path, directory, deadline):
         return solver.readModel(str(original)) if time.perf_counter() < deadline else None
 
 
-def solve_mip(path: Path, directory: Path, *, seconds: float, workers: int, seed: int = 0) -> dict:
+def solve_mip(path: Path, directory: Path, *, seconds: float, workers: int, seed: int = 0,
+              relative_gap: float = 0.0, detailed_logs: bool = False) -> dict:
     """Time input preparation and native solving; leave the original vector for exact verification."""
     result = {
         "backend": "HiGHS", "version": None, "status": "ERROR", "seconds": 0.0,
@@ -102,10 +103,18 @@ def solve_mip(path: Path, directory: Path, *, seconds: float, workers: int, seed
         if type(seed) is not int or not 0 <= seed <= 2147483647:
             raise ValueError("seed must be an integer between 0 and 2147483647")
 
+        if type(relative_gap) not in (int, float) or not 0 <= relative_gap < 1 or type(detailed_logs) is not bool:
+            raise ValueError("Expected relative_gap in [0, 1) and boolean detailed_logs")
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        logfile = directory / "highs.log"
+        if logfile.is_symlink():
+            raise ValueError("Refusing a symlink for the HiGHS log")
+
         with _scheduler_lock:
             started = time.perf_counter()
             deadline = started + seconds
-            search_started = None
+            search_started = solver = None
             try:
                 solver = highspy.Highs()
                 result["version"] = solver.version()
@@ -113,7 +122,10 @@ def solve_mip(path: Path, directory: Path, *, seconds: float, workers: int, seed
                 progress = _MipProgress(result, started)
                 # MIP logging callbacks require output_flag. Suppress console I/O.
                 options = {"output_flag": True, "log_to_console": False, "threads": workers,
-                           "random_seed": seed, "mip_rel_gap": 0.0, "mip_abs_gap": 0.0}
+                           "random_seed": seed, "mip_rel_gap": float(relative_gap), "mip_abs_gap": 0.0,
+                           "log_file": str(logfile.resolve())}
+                if detailed_logs:
+                    options.update(mip_report_level=2, mip_min_logging_interval=1.0, log_dev_level=3)
 
                 def apply(name, value):
                     if solver.setOptionValue(name, value) != highspy.HighsStatus.kOk:
@@ -121,7 +133,7 @@ def solve_mip(path: Path, directory: Path, *, seconds: float, workers: int, seed
                     status, actual = solver.getOptionValue(name)
                     if status != highspy.HighsStatus.kOk or actual != value:
                         raise ValueError(f"HiGHS did not apply {name}={value}")
-                    result["applied_options"][name] = actual
+                    result["applied_options"][name] = logfile.name if name == "log_file" else actual
 
                 for name, value in options.items():
                     apply(name, value)
@@ -149,9 +161,13 @@ def solve_mip(path: Path, directory: Path, *, seconds: float, workers: int, seed
                 result["input_seconds"] = (search_started if search_started is not None else ended) - started
                 if search_started is not None:
                     result["solve_seconds"] = ended - search_started
+                if solver is not None and "log_file" in result["applied_options"]:
+                    # Close the native stream even when the input consumed the whole budget.
+                    solver.setOptionValue("log_file", "")
 
         model_status = solver.getModelStatus()
         result["diagnostic"] = solver.modelStatusToString(model_status)
+        result["solver_status"] = model_status.name
         if run_status == highspy.HighsStatus.kError or model_status.name.endswith("Error"):
             return result
 
@@ -189,9 +205,12 @@ def solve_mip(path: Path, directory: Path, *, seconds: float, workers: int, seed
         if result["status"] in ("OPTIMAL", "FEASIBLE", "UNKNOWN"):
             if info.valid and info.mip_node_count >= 0 and math.isfinite(info.mip_dual_bound):
                 result["bound"] = info.mip_dual_bound
-            elif model_status == statuses.kOptimal:
+            elif model_status == statuses.kOptimal and not relative_gap:
                 # HiGHS leaves MIP statistics unset on purely continuous models.
                 result["bound"] = result["objective"]
+        # A native "optimal" under a relaxed tolerance need not prove equality.
+        if relative_gap and model_status == statuses.kOptimal:
+            result.update(status="FEASIBLE", gap_termination=True)
         progress.finish(solution.col_value if feasible else ())
     except (OSError, EOFError, ValueError, RuntimeError, OverflowError) as exc:
         result.update(status="ERROR", diagnostic=str(exc))

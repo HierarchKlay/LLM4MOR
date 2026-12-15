@@ -86,7 +86,10 @@ def _observe(row, pair, clock):
                 and _objective(groups[0]) != _objective(groups[1]))
     # Do not award the other solver a win for a missing time or unresolved dispute.
     issue = None
-    if conflict:
+    if (row.get('protocol') or {}).get('relative_gap_limit', 0) or any(g.get('gap_termination') for g in groups):
+        # A tolerance-qualified result is not a full-budget censored proof attempt.
+        issue = 'positive_gap'
+    elif conflict:
         issue = 'objective_conflict'
     elif all(limits) and limits[0] != limits[1]:
         issue = 'different_limits'

@@ -48,6 +48,11 @@ def _previous(root, report):
                          ('workers', '求解线程数'), ('seed', '随机种子'), ('environment', '运行环境'),
                          ('relative_gap_limit', '相对间隙'), ('absolute_gap_limit', '绝对间隙')):
         _require(old[field] == new[field], title + '不匹配')
+    for field, title in (('detailed_logs', '日志级别'), ('pin_cores', '绑核模式')):
+        _require(old.get(field, False) == new.get(field, False), title + '不匹配')
+    if new.get('pin_cores'):
+        _require(old.get('assigned_cpus') == new['assigned_cpus'] and old['jobs'] == new['jobs'],
+                 '绑核或并行数不匹配')
     return case, prev
 
 
@@ -57,14 +62,32 @@ def _solver_matches(key, group, prev, report, options, model, folder, target):
     worker_key = 'threads' if key == 'A' else 'num_workers'
     _require(applied[worker_key] == proto['workers'] and applied['random_seed'] == proto['seed'],
              '历史求解参数不匹配')
+    _require(not (group['status'] == 'OPTIMAL' and proto['relative_gap_limit'] > 0)
+             and (not group.get('gap_termination') or (proto['relative_gap_limit'] > 0
+                                                       and group['status'] == 'FEASIBLE')),
+             '历史证优口径与间隙设置不匹配')
     if key == 'A':
         import highspy
         _require(group['backend'] == 'HiGHS' and group['version'] == highspy.Highs().version(),
                  'HiGHS 版本不匹配')
-        _require(applied['mip_rel_gap'] == applied['mip_abs_gap'] == 0, 'HiGHS 间隙设置不匹配')
+        _require(applied['mip_rel_gap'] == proto['relative_gap_limit']
+                 and applied['mip_abs_gap'] == 0, 'HiGHS 间隙设置不匹配')
+        if proto.get('detailed_logs'):
+            _require(applied.get('log_dev_level') == 3 and applied.get('mip_report_level') == 2
+                     and applied.get('mip_min_logging_interval') == 1, 'HiGHS 日志选项不匹配')
         return
     _require(prev['protocol']['linear_backend'] == proto['linear_backend'], 'B 组求解入口不同')
-    _require(applied['relative_gap_limit'] == applied['absolute_gap_limit'] == 0, 'CP-SAT 间隙设置不匹配')
+    _require(applied['relative_gap_limit'] == proto['relative_gap_limit']
+             and applied['absolute_gap_limit'] == 0, 'CP-SAT 间隙设置不匹配')
+    _require(applied.get('log_subsolver_statistics', False) == proto.get('detailed_logs', False),
+             'CP-SAT 日志选项不匹配')
+    from .runner import _check_workers
+    _check_workers(group, proto['workers'])
+    _require(group.get('backend_num_workers', proto['workers']) == proto['workers'],
+             '历史 CP-SAT 实际线程数不同')
+    if options.linear_backend != 'ortools' and 2 <= proto['workers'] <= 7:
+        _require('backend_num_workers' in group or 'log_search_progress' in applied,
+                 '无法确认旧 MiniZinc 的实际线程数')
     if options.linear_backend == 'ortools':
         import ortools
         _require(group['numeric_mode'] == 'ortools_mip_scaling' and group['version'] == ortools.__version__
@@ -128,10 +151,13 @@ def _restore(group, key, folder, target, source, options, model, verify):
         # Recompute requested checkpoints from the original events, including solver timeouts.
         annotate_performance(group, objective_scale=1 if native else model.objective_scale,
                              limit_seconds=options.seconds, checkpoints=options.checkpoints, sense=model.sense)
+        logs = ('highs.log',) if key == 'A' else ('solver.stderr', 'solver.log', 'solver.jsonl')
+        for name in logs:
+            if (folder / name).exists():
+                shutil.copyfile(_file(folder, name), temp / name)
+        if getattr(options, 'detailed_logs', False):
+            _require((temp / ('highs.log' if key == 'A' else 'solver.log')).is_file(), '缺少详细日志')
         if key == 'B':
-            for name in ('solver.stderr', 'solver.log' if native else 'solver.jsonl'):
-                if (folder / name).exists():
-                    shutil.copyfile(_file(folder, name), temp / name)
             if not native and (options.matrix_context in ('fzn', 'both') or (folder / 'model.fzn').exists()):
                 shutil.copyfile(_file(folder, 'model.fzn'), temp / 'model.fzn')
                 _require(file_hash(temp / 'model.fzn') == group['fzn_sha256'], '历史 FZN 已改变')

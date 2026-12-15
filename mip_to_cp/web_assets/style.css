@@ -123,6 +123,9 @@ input.toggle {appearance:none;width:32px;height:19px;border-radius:14px;backgrou
 #jobHint,#reuseHint,#retryHint,#reuseState {font-size:12px}
 #jobHint.warning {color:var(--amber)}
 #reuseHint,#retryHint {margin-top:-4px}
+#pinHint,#logHint,#gapHint,#repairHint {font-size:12px;line-height:1.55;margin-top:-4px}
+#gapHint.warning {color:var(--amber)}
+.history-badge.mismatch {color:#873c16;background:#ffe0c9;font-weight:600}
 #reuseFrom {text-overflow:ellipsis}
 .history-badge {color:#805011;background:#fff1d8;font-size:11px;padding:2px 5px;border-radius:4px;cursor:help}
 .batch-setup {font-size:13px;overflow-wrap:anywhere}
