@@ -1,0 +1,374 @@
+"""Fixed-cohort linear MIP experiment. Only the frozen candidate sees the evaluation data."""
+import json, sys, os, subprocess, re, gzip, hashlib, signal, threading
+from contextlib import contextmanager
+from pathlib import Path
+from fractions import Fraction
+from time import monotonic as clock
+from llm_client import LLMClient, LLMRequestError
+from mip_to_cp.shared import verify_run, compare, save_json
+from mip_to_cp.sampling import indexed_evidence, evidence_stats
+from mip_to_cp.catalog import catalog_rows
+from mip_to_cp.protocol import file_hash
+from mip_to_cp.generate import generate, _visible_model, preview_input, _MZN_TOKENS
+from mip_to_cp.lookup import lookup
+from mip_to_cp.mps import read_mps
+from mip_to_cp.reference import compare_reference
+from mip_to_cp.performance import annotate_performance, _admissible
+from dlinear import build
+
+HERE = Path(__file__).resolve().parent
+CASES = json.loads((HERE/'cases.json').read_text())
+BY_NAME = {c['instance']: c for c in CASES}
+if not CASES or len(BY_NAME)!=len(CASES) or any(
+        not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*',name) for name in BY_NAME):
+    raise ValueError('清单含无效或重复的算例名')
+for case in CASES:
+    for group in ('A','C'):
+        old=case[group]
+        perf=old['performance']
+        if (perf['limit_seconds']!=300 or [p['seconds'] for p in perf['checkpoints']]!=[60,300]
+                or perf['sense']!=case['matrix']['sense'] or old.get('inherited_from')
+                or not _admissible(old)):
+            raise ValueError('历史结果不符合配对协议，请核对清单')
+PROMPT = (HERE/'mip_prompt.txt').read_text()
+REVISION = 'C-D-2.0'
+POLICY = dict(primary_pair='C_D', cohort_sha256=file_hash(HERE/'cases.json'), seconds=300, workers=1, jobs=1, seed=0, rel_gap=0, abs_gap=0,
+              clock='engine_input_wall', log_level='detail', llm_timeout=180, llm_retries=3,
+              max_repairs=1, matrix_context='summary', max_queries_per_attempt=4,
+              prompt_sha256=file_hash(HERE/'mip_prompt.txt'), historical_routing='fixed',
+              historical_feedback=False, adapter=REVISION, compiler='MiniZinc -O0 / linear FlatZinc JSON')
+def emit(s):
+    print(s, flush=True)
+
+def safe_env():
+    return {k:v for k,v in os.environ.items() if k in
+            ('PATH','LANG','LC_ALL','MZN_STDLIB_DIR','TMPDIR','LD_LIBRARY_PATH','OPENBLAS_NUM_THREADS','OMP_NUM_THREADS')}
+
+def get_evidence(name, index, path, extended):
+    if not index:
+        return {}
+    row=next((r for r in catalog_rows(index,'collection') if r['instance']==name),None)
+    return indexed_evidence(row, path, extended=extended) if row else {}
+
+def input_stats(target, summary, evidence, extended=False):
+    task=preview_input(target,summary,evidence,extended=extended)
+    def digest(obj):
+        return hashlib.sha256(json.dumps(obj,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    stats=evidence_stats(evidence,extended=extended)
+    stats.update(context='extended' if extended else 'matched',
+                 summary_sha256=digest(task['summary']), main_sha256=file_hash(target/'model.mzn'),
+                 first_task_sha256=digest(task), data_bytes=task['instance_data'].get('bytes'),
+                 data_coverage=task['instance_data'].get('coverage'),
+                 task_chars=len(json.dumps(task,ensure_ascii=False)))
+    return task,stats
+
+def prepare_input(source,case,target):
+    model=read_mps(source)
+    summary=model.describe()
+    model.write_linear(target)
+    if file_hash(target/'instance.dzn')!=case['dzn_sha256']:
+        raise RuntimeError('DZN 指纹与历史记录不一致，停止本例。')
+    return model,summary
+
+def guard(canonical, source):
+    head=canonical.split('constraint forall',1)[0]
+    tail=canonical[canonical.index('var int: objective'):]
+    visible=_visible_model(source)
+    if not visible.startswith(_visible_model(head)) or not visible.endswith(_visible_model(tail)):
+        raise ValueError('Copy all canonical declarations through x and the final objective and solve statements verbatim. Edit only the middle region.')
+    if any(m.lastgroup in ('string','quoted') for m in _MZN_TOKENS.finditer(source)):
+        raise ValueError('Use only linear model text. No strings, quoted identifiers or external files.')
+    if re.search(r'\b(include|output|predicate|function|annotation|file_path|trace|read_int|read_ints|read_string|read_float|read_bool|read_line|read_data|read_file|write_file|abort|assert|warm_start|seq_search|int_search|float_search)\b',visible):
+        raise ValueError('Use only declarative linear constraints. No files, output, search directives or user functions.')
+    return visible != _visible_model(canonical)
+
+class ExportTimeout(TimeoutError):
+    pass
+
+@contextmanager
+def export_deadline(deadline):
+    """Interrupt JSON decoding and MPS emission in the isolated Linux worker."""
+    def expire(*_):
+        raise ExportTimeout()
+
+    left=deadline-clock()
+    if left<=0:
+        raise ExportTimeout()
+    # Embedded callers may own SIGALRM. Never steal their timer. The normal
+    # worker is single-threaded with no other timer and always takes this path.
+    armed=(hasattr(signal,'setitimer') and threading.current_thread() is threading.main_thread()
+           and not signal.getitimer(signal.ITIMER_REAL)[0])
+    if armed:
+        previous=signal.signal(signal.SIGALRM,expire)
+    try:
+        if armed:
+            signal.setitimer(signal.ITIMER_REAL,left)
+        yield
+        if clock()>=deadline:
+            raise ExportTimeout()
+    finally:
+        if armed:
+            signal.setitimer(signal.ITIMER_REAL,0)
+            signal.signal(signal.SIGALRM,previous)
+
+def repair_hint(reason):
+    """Send fixed hints and model coordinates only. Native logs stay local."""
+    if reason.startswith('MiniZinc compilation failed'):
+        where=re.search(r'\bmodel\.mzn:(\d{1,6})(?:\.(\d{1,6}))?',reason)
+        position=' near model.mzn:'+where[1]+('.'+where[2] if where[2] else '') if where else ''
+        category=next((k for k in ('syntax error','type error','evaluation error','arithmetic error',
+                                    'undefined identifier','array index out of bounds')
+                       if k in reason.lower()),'compilation error')
+        return f'MiniZinc {category}{position}. Check declarations, syntax, types and array indices.'
+    for prefixes,hint in (
+        (('original row ','invalid integer value','Failed Integrality','Invalid projection'),
+         'The projected x failed original feasibility or integrality checks. Restore all original bounds and row sides.'),
+        (('Mapped objective','Nonintegral DZN'), 'Restore the exact original x projection and objective.'),
+        (('Unsupported non-linear','Unsupported variable','Unsafe or unsupported','Nonzero coefficient',
+          'Malformed or unsupported','No recoverable','No columns','FlatZinc','Expected an integer'),
+         'Use only supported linear rows, safe coefficients and a recoverable original x array.'),
+        (('展平阶段','Invalid result'), 'Flattening detected an inconsistency. Check every added constraint.'),
+        (('Copy all','Use only','MiniZinc','Unsupported MiniZinc','Expected a public','Expected a scalar',
+          'The solve','Expected one','Expected objective','Generated MiniZinc'),
+         'Keep all canonical declarations through x and the objective and solve items. No includes, strings or custom output.'),
+        (('Invalid lookup','Lookup','No more','Source','Use a source','Invalid source'),
+         'Use only the documented query schema and budget, or return the candidate directly.'),
+        (('Return exactly','Expected','Duplicate field','Specify kind','Invalid','Extra data','Unterminated','Expecting'),
+         'Return valid JSON with exactly four nonempty strings: kind, mapping, justification and model.'),
+    ):
+        if reason.startswith(prefixes):
+            return hint
+    return 'The candidate failed validation. Recheck the full linear model, projection and response format.'
+
+def check_reference(run, case, model, budget):
+    # Post-run only, never use A/C to retry or pick a candidate.
+    bases={k:case[k] for k in ('A','C') if k in case}
+    conflict=compare(run,bases,model.sense)
+    ref=case.get('reference') or {}
+    run['reference_comparison']=compare_reference(run,ref,model.sense)
+    if ref.get('status') in ('opt','best') and run.get('original_bound') is not None:
+        target=Fraction(ref['objective'])
+        delta=Fraction(run['original_bound'])-target
+        if (delta if model.sense=='min' else -delta)>max(Fraction(1,10000),abs(target)/1000000):
+            conflict=conflict or 'The candidate bound excludes a published feasible objective.'
+    if run['status']=='UNBOUNDED':
+        conflict='Unexpected unbounded model on a finite original domain'
+    if conflict:
+        run['contradiction']=conflict
+    annotate_performance(run,objective_scale=model.objective_scale,objective_reduction=model.objective_reduction,
+        limit_seconds=budget,checkpoints=[60],sense=model.sense)
+    run['valid']=_admissible(run) and bool(run.get('highs_started')) and not run.get('watchdog')
+    if not run['valid']:
+        run['failure_reason']=(run.get('verification_error') or conflict or
+            (run['reference_comparison']['reason'] if run['reference_comparison']['status']=='CONTRADICTION' else None)
+            or run.get('diagnostic') or 'No valid HiGHS result')
+    run['bound_scope']='candidate_model_in_original_units'
+
+def solve_trial(model, source, folder, budget):
+    start=clock()
+    mz=os.environ['MIPCP_MINIZINC']
+    command=[mz,'--solver',str(HERE/'linear.msc'),'-c','-O0','--output-mode','json',
+             '--fzn-format','json','--fzn','flat.fzn.json','--ozn','flat.ozn','model.mzn','instance.dzn']
+    result=dict(status='UNKNOWN',verification='NO_SOLUTION',highs_started=False,valid=False,
+                seconds=None,solve_seconds=None,progress=[],objective=None,bound=None)
+    def exhausted(reason):
+        result.update(seconds=clock()-start,diagnostic=reason,verification='NO_SOLUTION',watchdog=True)
+        return result
+    def worker_failure(reason):
+        result.update(status='ERROR',seconds=clock()-start,diagnostic=reason,infrastructure_error=True)
+        return result
+    emit('线性模型展平与 MPS 导出')
+    log=folder/'compile.log'
+    fzn=folder/'flat.fzn.json'
+    try:
+        with log.open('wb') as f:
+            try:
+                proc=subprocess.run(command,cwd=folder,stdout=f,stderr=f,timeout=budget,env=safe_env(),stdin=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                return exhausted('Compilation reached time limit before a MIP was available')
+        result['flatten_seconds']=clock()-start
+        if proc.returncode or not fzn.is_file():
+            if proc.returncode<0:
+                return worker_failure(f'MiniZinc terminated by signal {-proc.returncode}. See compile.log')
+            msg=log.read_text(errors='replace')[-2600:].replace(str(folder),'[case]').replace(str(HERE),'[tool]')
+            raise ValueError(f'MiniZinc compilation failed ({proc.returncode}) {msg}')
+        begin=clock()
+        try:
+            with export_deadline(start+budget):
+                with fzn.open() as f:
+                    doc=json.load(f)
+                if doc.get('solve',{}).get('method')=='satisfy' and 'model inconsistency detected' in log.read_text(errors='replace').lower():
+                    result.update(status='COMPILE_INFEASIBLE',seconds=clock()-start,
+                        diagnostic='展平阶段检出矛盾，未调用 HiGHS。请复核改写的保真性。')
+                    return result
+                out=folder/'model.mps'
+                stats=build(doc, model, out, ozn_path=folder/'flat.ozn')
+                del doc
+                projection=stats.pop('projection')
+                result.update(compiled=stats,export_seconds=clock()-begin)
+        except ExportTimeout:
+            result['export_seconds']=clock()-begin
+            return exhausted('FlatZinc decoding or MPS export exceeded the remaining time budget')
+    finally:
+        fzn.unlink(missing_ok=True)
+        (folder/'flat.ozn').unlink(missing_ok=True)
+    left=budget-(clock()-start)
+    if left<=0:
+        return exhausted('Input preparation exceeded budget before HiGHS')
+    emit('HiGHS 求解')
+    with (folder/'worker.log').open('wb') as log:
+        try:
+            proc=subprocess.run([sys.executable,'-EsB',str(HERE/'highs_worker.py'),str(start),str(budget)],
+                cwd=folder,stdin=subprocess.DEVNULL,stdout=log,stderr=log,timeout=left+30,env=safe_env())
+        except subprocess.TimeoutExpired:
+            return exhausted('HiGHS watchdog interrupted the attempt after 30 s grace. No final snapshot.')
+    raw=folder/'native.json'
+    if proc.returncode or not raw.is_file():
+        return worker_failure(f'HiGHS worker exited with {proc.returncode}. See worker.log')
+    try:
+        native=json.loads(raw.read_text())
+    except ValueError:
+        return worker_failure('HiGHS worker produced invalid JSON. See worker.log')
+    if not isinstance(native,dict) or not {'status','seconds','highs_started'}<=native.keys():
+        return worker_failure('HiGHS worker produced an incomplete report. See worker.log')
+    result.update(native)
+    raw.unlink()
+    vec=result.pop('values',None)
+    result['mps_sha256']=file_hash(out)
+    with gzip.open(folder/'projection.json.gz','wt',encoding='utf-8',compresslevel=1) as f:
+        json.dump(projection,f,separators=(',',':'))
+    result['model_sha256']=file_hash(folder/'model.mzn')
+    if vec is not None:
+        try:
+            x=[vec[j] if isinstance(j,str) else j for j in projection]
+            if any(abs(v-round(v))>1e-5 for v in x):
+                raise ValueError('Projected solution is not integral')
+            result['values']=[round(v) for v in x]
+            value=result['objective']
+            if value is None or abs(value-round(value))>1e-5:
+                raise ValueError('Nonintegral DZN objective from HiGHS')
+            result.update(raw_solver_objective=value,objective=round(value))
+        except (KeyError,ValueError,TypeError) as exc:
+            result.pop('values',None)
+            result.update(verification='FAIL',verification_error=f'Invalid projection: {exc}')
+            return result
+    emit('回验原始变量、约束和目标')
+    verify_run(result,model,source,folder,os.environ['MIPLIB_SOLCHECKER'])
+    checker=result.get('official_checker')
+    if checker and checker.get('returncode')!=0:
+        result.update(status='ERROR',infrastructure_error=True)
+    return result
+
+def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False):
+    t0=clock()
+    target=work/'input'
+    model,summary=prepare_input(source,case,target)
+    original=(target/'model.mzn').read_text()
+    _,stats=input_stats(target,summary,evidence,extended)
+    count=stats['files']
+    own=dict(instance=case['instance'],group=group,protocol={**POLICY,'seconds':budget,'context':stats['context']},
+        source_sha256=file_hash(source),dzn_sha256=case['dzn_sha256'],sampling=stats,
+        preparation_seconds=clock()-t0,attempts=[],evidence_count=count,
+        history_evidence_count=case.get('evidence_count'),evidence_count_matches=count==case.get('evidence_count'),
+        llm_model=getattr(client,'model',None),wire=getattr(client,'wire_api',None))
+    attempts=own['attempts']
+    feedback=None
+    for n in range(1,3 if group=='D' else 2):
+        folder=work/f'trial-{n}'
+        folder.mkdir()
+        meta={}
+        run=dict(status='ERROR',verification='NO_SOLUTION',valid=False,seconds=None,solve_seconds=None)
+        gen=0.0
+        changed=None
+        reason=None
+        begin=clock()
+        try:
+            if group=='D':
+                if client is None:
+                    raise RuntimeError('模型未配置')
+                emit(f'第 {n} 轮 MIP '+('重构' if n==1 else '修复'))
+                try:
+                    meta=generate(target,client=client,summary=summary,evidence=evidence,feedback=feedback,
+                                lookup=lambda q:lookup(model,q),system_prompt=PROMPT,extended=extended)
+                finally:
+                    gen=clock()-begin
+            else:
+                meta=dict(kind='identity',mapping='Original x',justification='Compiler control')
+            text=(target/'model.mzn').read_text()
+            changed=guard(original,text)
+            (folder/'model.mzn').write_text(text)
+            os.link(target/'instance.dzn',folder/'instance.dzn')
+            run=solve_trial(model,source,folder,budget)
+            if not run.get('infrastructure_error') and (
+                    run.get('verification')=='FAIL' or run['status'] in ('ERROR','COMPILE_INFEASIBLE')):
+                reason=run.get('verification_error') or run.get('diagnostic') or 'Invalid result'
+        except LLMRequestError as exc:
+            run.update(diagnostic=f'API 请求失败 ({exc.category})',api_error=True)
+        except OSError as exc:
+            run.update(diagnostic=f'Local I/O or process failure ({type(exc).__name__}, errno={exc.errno})',
+                       infrastructure_error=True,seconds=None if changed is None else max(0.,clock()-begin-gen))
+        except (ValueError,OverflowError) as exc:
+            run.update(diagnostic=str(exc)[:3000],seconds=None if changed is None else max(0.,clock()-begin-gen))
+            reason=run['diagnostic']
+        run.update(meta,attempt=n,generation_seconds=gen,model_changed=changed)
+        if 'applied_options' in run:
+            run['applied_options'].pop('log_file',None)
+        api_log = target / 'llm' / f'attempt-{n:03d}' / 'calls.json'
+        if api_log.is_file():
+            calls=json.loads(api_log.read_text())['calls']
+            def total(items):
+                return sum(items) if items and all(type(v) is int for v in items) else None
+            run['interaction']=dict(calls=len(calls),
+                queries=[dict(kind=c['query_kind'],result_chars=c.get('result_chars'))
+                         for c in calls if c.get('query_kind') in ('source','rows','columns')],
+                lookups=sum(1 for call in calls
+                if (call.get('reply_file') or '').startswith('query-')),
+                http_attempts=total([call.get('http_attempts') for call in calls]),
+                usage={k:total([(call.get('usage') or {}).get(k) for call in calls])
+                       for k in ('input_tokens','output_tokens','total_tokens')})
+        attempts.append(run)
+        if reason:
+            run['failure_reason']=reason[:3000]
+        save_json(folder/'trial.json',run)
+        if not reason or group!='D' or n>=2:
+            break
+        feedback=repair_hint(reason)
+    final=attempts[-1]
+    check_reference(final,case,model,budget)
+    save_json(folder/'trial.json',final)
+    own.update(valid=final['valid'],candidate_generation_seconds=sum(x['generation_seconds'] for x in attempts),
+        wall_seconds=clock()-t0,api_error=bool(final.get('api_error')))
+    save_json(work/'report.json',own)
+    return own
+
+def work_once(cfg):
+    case=BY_NAME[cfg['instance']]
+    source=Path(cfg['source'])
+    if file_hash(source)!=case['source_sha256']:
+        raise ValueError('MPS 文件与上轮指纹不同')
+    if cfg.get('group')!='D' or cfg.get('context') not in ('matched','extended'):
+        raise ValueError('Invalid group or context')
+    extended=cfg['context']=='extended'
+    work=Path(cfg['folder'])
+    evidence=get_evidence(case['instance'],Path(cfg['index']) if cfg.get('index') else None,
+                         Path(cfg['models']) if cfg.get('models') else None,extended)
+    if cfg.get('preview'):
+        target=work/'input'
+        _,summary=prepare_input(source,case,target)
+        task,stats=input_stats(target,summary,evidence,extended)
+        save_json(work/'preview.json',dict(task=task,sampling=stats,system=PROMPT))
+        return
+    client=LLMClient(cfg['base_url'],cfg.get('key',''),cfg['model'],timeout=POLICY['llm_timeout'],
+                     wire_api=cfg['wire'],json_mode=True,retries=POLICY['llm_retries'])
+    return run_case(source,case,work,'D',client,evidence,extended=extended)
+
+if __name__=='__main__':
+    cfg=json.load(sys.stdin)
+    try:
+        work_once(cfg)
+    except Exception as exc:
+        msg=str(exc)
+        if cfg.get('key'):
+            msg=msg.replace(cfg['key'],'[redacted]')
+        save_json(Path(cfg['folder'])/'error.json',dict(reason=f'{type(exc).__name__} {msg[:1200]}'))
+        sys.exit(2)

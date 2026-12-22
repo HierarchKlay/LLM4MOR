@@ -1,0 +1,487 @@
+"""A localhost-only sidecar. It never modifies the old application or its runs."""
+import argparse, fcntl, hashlib, json, os, secrets, re, subprocess, sys, tempfile, threading, time, urllib.parse
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from engine import BY_NAME, CASES, HERE, POLICY, REVISION, emit, file_hash, save_json
+from llm_client import api_key_for
+from paired import analyze, csv_text
+from mip_to_cp.connection import diagnose
+from mip_to_cp.prepare import instance_name,preferred_models
+
+PILOT = {c['tier']:c['instance'] for c in CASES if c.get('pilot')}
+
+def ident(path):
+    return hashlib.sha256(str(path).encode()).hexdigest()
+
+def read_json(path):
+    return json.loads(path.read_text(encoding='utf-8'))
+
+def history():
+    p=HERE/'review.json'
+    if not p.exists():
+        return {}
+    return {k:v for k,v in read_json(p).items() if k in BY_NAME and
+            v.get('source_sha256')==BY_NAME[k].get('source_sha256')}
+
+def match_input(stats, review):
+    if not stats or not review:
+        return {}
+    return {k:stats[k]==review[k] for k in ('main_sha256','summary_sha256','files') if k in stats and k in review}
+
+def settings(data):
+    for k in ('model','base_url','key','wire'):
+        if type(data.get(k,'')) is not str or any(ch in data.get(k,'') for ch in '\r\n\0'):
+            raise ValueError('接口设置应为单行文字')
+    base=data.get('base_url','').strip().rstrip('/')
+    try:
+        url=urllib.parse.urlsplit(base)
+        _=url.port
+        base.encode('ascii')
+    except (ValueError,UnicodeError):
+        raise ValueError('请核对地址和端口') from None
+    if (url.scheme not in ('http','https') or not url.hostname or url.username is not None
+            or url.query or url.fragment or any(c.isspace() for c in base)):
+        raise ValueError('请输入有效的 API 基础地址，密钥单独填写')
+    if url.path.lower().endswith(('/chat/completions','/responses')):
+        raise ValueError('请去掉地址末尾的接口路径，程序会按协议自动追加')
+    model=data.get('model','').strip()
+    wire=data.get('wire','chat')
+    if wire not in ('chat','responses') or not model:
+        raise ValueError('请检查模型标识和接口类型')
+    key=data.get('key','').strip()
+    if not key and base==os.getenv('LLM_BASE_URL','').rstrip('/'):
+        key=api_key_for(base)
+    if key and (not key.isascii() or not key.isprintable() or any(c.isspace() for c in key)):
+        raise ValueError('密钥应为单行 ASCII 字符，请去掉空格及 Bearer 前缀')
+    return dict(base_url=base,model=model,wire=wire,key=key)
+
+def context_of(data):
+    mode=data.get('context','matched')
+    if mode not in ('matched','extended'):
+        raise ValueError('取材方式无效')
+    return mode
+
+def worker_env():
+    return {k:v for k,v in os.environ.items() if not k.startswith(('OPENAI_','LLM_'))}
+
+def group_view(r,own=None):
+    pt=(r.get('performance',{}).get('checkpoints') or [{}])[-1]
+    valid=r.get('valid',True) if own is not None else True
+    return dict(valid=valid,status=r['status'],proof=pt.get('proof_status') if valid else None,
+        seconds=r.get('seconds'),solve_seconds=r.get('solve_seconds'),flatten_seconds=r.get('flatten_seconds'),
+        export_seconds=r.get('export_seconds'),first_solution_seconds=r.get('first_solution_seconds'),
+        generation_seconds=own['candidate_generation_seconds'] if own else r.get('generation_seconds'),
+        verification=r.get('verification'),kind=r.get('kind'),changed=r.get('model_changed'),
+        checker=(r.get('official_checker') or {}).get('accepted'),
+        reference=(r.get('reference_comparison') or {}).get('status'),attempt=r.get('attempt'),
+        submission=own.get('submission',1) if own else None,reason=(r.get('failure_reason') or '')[:1400])
+
+def clean_export(rec):
+    # Remove paths, model text, raw API traffic, sensitive connection fields and diagnostics.
+    if 'attempts' not in rec:
+        return dict(valid=False,status='ERROR',failure_type='worker_error',submission=rec.get('submission',1))
+    out={k:rec.get(k) for k in ('group','valid','source_sha256','dzn_sha256','evidence_count','history_evidence_count',
+        'sampling','evidence_count_matches','preparation_seconds','candidate_generation_seconds','wall_seconds','api_error')}
+    keys=('status solver_status verification version backend seconds solve_seconds input_seconds native_input_seconds '
+        'adapter_seconds read_model_seconds flatten_seconds export_seconds generation_seconds verification_seconds '
+        'objective bound original_objective original_bound proof_seconds first_solution_seconds attempt model_changed kind '
+        'compiled model_sha256 mps_sha256 performance solver_stats progress_complete gap_limited applied_options '
+        'valid bound_scope watchdog infrastructure_error api_error highs_started interaction').split()
+    out['submission']=rec.get('submission',1)
+    out['attempts']=[]
+    for r in rec['attempts']:
+        t={k:r[k] for k in keys if k in r}
+        t.update(contradiction=bool(r.get('contradiction')),reference_status=r.get('reference_comparison',{}).get('status'),
+                 checker_accepted=r.get('official_checker',{}).get('accepted'))
+        out['attempts'].append(t)
+    return out
+
+class Desk:
+    def __init__(self,root,data):
+        self.root=root
+        self.data=data
+        self.stage=''
+        self.notice=''
+        self.group='D'
+        self.review=history()
+        self.busy_preview=False
+        self.busy_probe=False
+        self.active=None
+        self.running=False
+        self.stop=threading.Event()
+        self.lock=threading.RLock()
+        self.sources={}
+        self.reason={}
+        self.results={}
+        self.base=os.getenv('LLM_BASE_URL','')
+        if any(ch in self.base for ch in ('?','#','@')):
+            self.base=''
+        self.model=os.getenv('LLM_MODEL','')
+        self.wire='chat'
+        self.path=root/'campaign.json'
+        self.profile=read_json(self.path) if self.path.exists() else {}
+        if self.profile and self.profile.get('policy')!=POLICY:
+            raise ValueError('实验版本与目录不一致，请用 --tag 建立新批次。')
+        self.model=self.profile.get('model',self.model)
+        self.wire=self.profile.get('wire',self.wire)
+        self.index=next((p for p in (data/'index'/'MIPLIB2017_index.csv',data/'index'/'MIPLIB2017_coverage.csv',
+                        data/'MIPLIB2017_offline_index.zip') if p.is_file()),None)
+        self.models=preferred_models(data)
+        if not self.models.exists():
+            self.models=None
+        candidates={}
+        for p in (data/'instances').rglob('*'):
+            if p.name.lower().endswith(('.mps','.mps.gz')) and p.is_file():
+                name=instance_name(p)
+                if name in BY_NAME:
+                    candidates.setdefault(name,[]).append(p)
+        for name,c in BY_NAME.items():
+            selected=candidates.get(name,[])
+            try:
+                ok=[p for p in selected if file_hash(p)==c['source_sha256']]
+                if ok:
+                    self.sources[name]=ok[0]
+                else:
+                    self.reason[name]='MPS 指纹与历史不同，请放回原文件。' if selected else '未找到历史 MPS 文件'
+            except OSError:
+                self.reason[name]='无法读取原文件'
+            path=self.root/'D'/name/'current.json'
+            if path.exists():
+                record=read_json(path)
+                if (not self.profile or record.get('source_sha256',c['source_sha256'])!=c['source_sha256']
+                        or record.get('dzn_sha256',c['dzn_sha256'])!=c['dzn_sha256']
+                        or record.get('instance',name)!=name or record.get('group','D')!='D'
+                        or record.get('protocol',{}).get('context',self.profile.get('context'))!=self.profile.get('context')):
+                    raise ValueError('旧记录和当前批次不匹配，请使用新批次名')
+                self.results['D',name]=record
+        messages=[f'原始 MPS 核对通过 {len(self.sources)}/{len(CASES)}']
+        if not self.index:
+            messages.append('缺少索引，D 只使用矩阵')
+        elif not self.models:
+            messages.append('缺少 models，D 仍可使用索引说明和矩阵')
+        self.stage='。'.join(messages)
+        self.check=self.stage
+        emit(self.stage)
+    def pilot(self):
+        return [PILOT[t] if PILOT.get(t) in names else min(names,key=lambda n:BY_NAME[n]['matrix']['n_nonzeros'])
+                for t in ('P3','P4','P2','P1')
+                if (names:=[n for n in BY_NAME if n in self.sources and BY_NAME[n]['tier']==t])]
+
+    def pairs(self):
+        with self.lock:
+            report=analyze(CASES,self.results,self.sources)
+            # Sensitivity check using only measurements available in both archives.
+            aligned=[]
+            for c in CASES:
+                n=c['instance']
+                a=match_input(self.results.get(('D',n),{}).get('sampling'),self.review.get(n))
+                if len(a)==3 and all(a.values()):
+                    aligned.append(c)
+            subset=analyze(aligned,self.results,self.sources)
+            for t in report:
+                report[t]['aligned']=subset[t]['summary']
+            return report
+
+    def state(self):
+        with self.lock:
+            rows=[]
+            for c in CASES:
+                name=c['instance']
+                row={k:c[k] for k in ('id','instance','tier','subtier','matrix')}
+                row.update(ready=name in self.sources,reason=self.reason.get(name,''),
+                           A=group_view(c['A']),C=group_view(c['C']),D=None,history_files=c.get('evidence_count'))
+                row['A']['snapshots']=c['A']['performance']['checkpoints']
+                rec=self.results.get(('D',name))
+                if rec and rec.get('attempts'):
+                    row['D']=group_view(rec['attempts'][-1],rec)
+                    row['D']['sampling']=rec.get('sampling')
+                    row['D']['alignment']=match_input(rec.get('sampling'),self.review.get(name))
+                    row['D']['lookups']=sum((a.get('interaction') or {}).get('lookups',0) for a in rec['attempts'])
+                elif rec:
+                    row['D']=dict(valid=False,status='ERROR',reason=rec.get('reason','任务中断'))
+                rows.append(row)
+            return dict(running=self.running,stage=self.stage,group='D',notice=self.notice,base_url=self.base,
+                        model=self.model,wire=self.wire,root=str(self.root),rows=rows,paired=self.pairs(),
+                        context=self.profile.get('context','matched'),locked=bool(self.profile),check=self.check,
+                        active=self.active,pilot=self.pilot(),tag=self.root.name,revision=REVISION,
+                        stopping=self.running and self.stop.is_set(),preparing=self.busy_preview or self.busy_probe)
+
+    def summary(self):
+        with self.lock:
+            rows=[]
+            for c in CASES:
+                r={k:c[k] for k in ('id','instance','tier','subtier','matrix','A','C','source_sha256','dzn_sha256')}
+                r['ready']=r['instance'] in self.sources
+                rec=self.results.get(('D',r['instance']))
+                if rec:
+                    r['D']=clean_export(rec)
+                    r['D']['alignment']=match_input(rec.get('sampling'),self.review.get(r['instance']))
+                rows.append(r)
+            return dict(format='llm4mor-cd-v2',planned=len(rows),protocol=POLICY,revision=REVISION,
+                context=self.profile.get('context'),model=self.profile.get('model'),wire=self.profile.get('wire'),
+                cases=rows,paired=self.pairs())
+
+    def task_input(self,name,dest,context):
+        return dict(group='D',instance=name,source=str(self.sources[name]),folder=str(dest),context=context,
+                    index=str(self.index) if self.index else None,models=str(self.models) if self.models else None)
+
+    def available(self):
+        if self.running or self.busy_preview or self.busy_probe:
+            raise ValueError('工作台正在处理任务，请稍后重试')
+
+    def preview(self,data):
+        name=data.get('instance')
+        context=context_of(data)
+        with self.lock:
+            self.available()
+            if not isinstance(name,str) or name not in self.sources:
+                raise ValueError('该算例的 MPS 未就绪，无法预览')
+            self.busy_preview=True
+        try:
+            # Isolate large parsing jobs from the server and release their memory at exit.
+            with tempfile.TemporaryDirectory(prefix='input-',dir=self.root) as tmp:
+                dest=Path(tmp)
+                cfg=dict(self.task_input(name,dest,context),preview=True)
+                p=subprocess.run([sys.executable,'-EsB',str(HERE/'engine.py')],cwd=dest,env=worker_env(),
+                                 input=json.dumps(cfg),capture_output=True,text=True)
+                if p.returncode or not (dest/'preview.json').exists():
+                    err=dest/'error.json'
+                    raise ValueError(read_json(err)['reason'] if err.exists() else '读取输入失败，请检查磁盘和内存')
+                preview=read_json(dest/'preview.json')
+                return dict(ok=True,instance=name,alignment=match_input(preview['sampling'],self.review.get(name)),**preview)
+        finally:
+            with self.lock:
+                self.busy_preview=False
+
+    def probe(self,data):
+        con=settings(data)
+        with self.lock:
+            self.available()
+            self.busy_probe=True
+        try:
+            result=diagnose(base=con['base_url'],model=con['model'],key=con['key'],wire=con['wire'],
+                            effort=None,summary=False,timeout=30)
+            return dict(ok=result['status']=='ok',message=result['report'],code=result['code'])
+        finally:
+            con.clear()
+            with self.lock:
+                self.busy_probe=False
+
+    def detail(self,data):
+        name=data.get('instance')
+        if not isinstance(name,str) or name not in BY_NAME:
+            raise ValueError('无效的算例')
+        with self.lock:
+            rec=self.results.get(('D',name),{})
+        info=dict(ok=True,C=self.review.get(name),D=[])
+        if not rec.get('attempts'):
+            return info
+        base=(self.root/'D'/name).resolve()
+        root=(base/rec['directory']).resolve()
+        if root.parent!=base or not root.is_relative_to(self.root.resolve()):
+            raise ValueError('无效的记录路径')
+        for i,trial in enumerate(rec['attempts'],1):
+            attempt=root/'input'/'llm'/f'attempt-{i:03d}'
+            model=attempt/'candidate.mzn'
+            # Only whitelisted artifacts of this submission. Do not reflect API settings.
+            def excerpt(path,limit=75000):
+                if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
+                    return None
+                with path.open(encoding='utf8',errors='replace') as f:
+                    return f.read(limit)
+            calls=[]
+            for j in range(1,POLICY['max_queries_per_attempt']+2):
+                prompt=attempt/('prompt.json' if j==1 else f'prompt-{j}.json')
+                if not prompt.is_file():
+                    break
+                answer=attempt/f'query-{j}.txt'
+                calls.append(dict(input=excerpt(prompt,240000),output=excerpt(answer if answer.exists() else attempt/'reply.txt')))
+            info['D'].append(dict(status=trial.get('status'),kind=trial.get('kind'),model=excerpt(model),
+                mapping=trial.get('mapping'),justification=trial.get('justification'),
+                reason=trial.get('failure_reason'),interaction=trial.get('interaction'),calls=calls))
+        return info
+
+    def start(self,data):
+        with self.lock:
+            self.available()
+            g,mode=data.get('group','D'),data.get('mode')
+            if g!='D' or mode not in ('pilot','all','selected','failed'):
+                raise ValueError('仅可运行 D，请核对范围')
+            todo=[n for n in BY_NAME if n in self.sources]
+            if mode=='pilot':
+                todo=self.pilot()
+            if mode=='selected':
+                names=data.get('names')
+                if not isinstance(names,list) or not names or any(type(n) is not str or n not in BY_NAME for n in names):
+                    raise ValueError('请先勾选待运行的算例')
+                todo=[n for n in dict.fromkeys(names) if n in self.sources]
+            todo=[n for n in todo if not self.results.get((g,n),{}).get('valid')
+                  and ((mode=='failed') == ((g,n) in self.results))]
+            if not todo:
+                raise ValueError('所选范围没有就绪的待运行项。失败项请用单独的重试入口。')
+            context=context_of(data)
+            con=settings(data)
+            profile=dict(model=con['model'],wire=con['wire'],service_fingerprint=ident(con['base_url']),
+                         policy=POLICY,context=context)
+            if self.profile and self.profile!=profile:
+                if self.profile.get('context')!=context or any(v.get('valid') for v in self.results.values()):
+                    raise ValueError('已有批次设置。更换取材方式、模型、协议或地址请用 --tag 建新批次。')
+            save_json(self.path,profile)
+            self.profile=profile
+            self.base,self.model,self.wire=con['base_url'],con['model'],con['wire']
+            self.running=True
+            self.stop.clear()
+            self.stage=f'D 待运行 {len(todo)} 例'
+            self.notice=''
+            threading.Thread(target=self.loop,args=(g,todo,con),daemon=False).start()
+            return f'已启动 D 组，共 {len(todo)} 例'
+
+    def loop(self,g,todo,con):
+        done,ok=0,0
+        try:
+            for i,n in enumerate(todo,1):
+                if self.stop.is_set():
+                    break
+                prefix=f'{g} · {i}/{len(todo)} · {n} · '
+                self.stage=prefix+'核对输入'
+                emit(self.stage)
+                base=self.root/g/n
+                base.mkdir(exist_ok=True,parents=True)
+                dest=Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S-'),dir=base))
+                self.active=n
+                payload=dict(con,**self.task_input(n,dest,self.profile['context']))
+                env=worker_env()
+                with (dest/'error.log').open('wb') as err, subprocess.Popen(
+                        [sys.executable,'-EsB',str(HERE/'engine.py')],cwd=dest,env=env,
+                        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=err,text=True) as p:
+                    p.stdin.write(json.dumps(payload))
+                    p.stdin.close()
+                    for s in p.stdout:
+                        self.stage=prefix+s.strip()[:180]
+                        emit(self.stage)
+                    status=p.wait()
+                if status==0 and (dest/'report.json').is_file():
+                    result=read_json(dest/'report.json')
+                elif (dest/'error.json').is_file():
+                    result=read_json(dest/'error.json')
+                else:
+                    result={'reason':f'工作进程退出 {status}，请查看 error.log'}
+                result.update(directory=dest.name,submission=self.results.get((g,n),{}).get('submission',0)+1)
+                save_json(base/'current.json',result)
+                with self.lock:
+                    self.results[g,n]=result
+                    save_json(self.root/'mip-rewrite-summary.json',self.summary())
+                done+=1
+                ok+=int(bool(result.get('valid')))
+                if result.get('api_error'):
+                    self.notice='API 请求失败，已暂停后续调用。请核对接口后继续。'
+                    break
+        except Exception as exc:
+            self.notice='任务中断，请检查磁盘空间和权限。'+type(exc).__name__
+        finally:
+            con.clear()
+            with self.lock:
+                self.stage=f'{g} 本批返回 {done}/{len(todo)}，有效 {ok}，失败或无效 {done-ok}'
+                self.running=False
+                self.active=None
+                emit(self.stage)
+
+def render_panel(token,offline=None):
+    template=(HERE/'panel.html').read_text().replace('__LOCAL_TOKEN__',token)
+    if offline is not None:
+        snapshot=json.dumps(offline,ensure_ascii=False,separators=(',',':'),allow_nan=False).replace('<',r'\u003c')
+        template=template.replace('const offline=null;', 'const offline='+snapshot+';')
+    return template.replace('/*__STYLE__*/',(HERE/'panel.css').read_text(),1).replace(
+        '/*__SCRIPT__*/',(HERE/'panel.js').read_text(),1)
+
+def serve(desk,port):
+    token=secrets.token_hex(24)
+    panel=render_panel(token).encode()
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self,*args): pass
+        def validhost(self):
+            return self.headers.get('Host') in (f'127.0.0.1:{port}',f'localhost:{port}')
+        def reply(self,body,code=200,download=None,mime=None):
+            data=body if isinstance(body,bytes) else json.dumps(body,ensure_ascii=False,allow_nan=False).encode()
+            self.send_response(code)
+            self.send_header('Content-Type',(mime or ('text/html' if isinstance(body,bytes) else 'application/json'))+'; charset=utf-8')
+            self.send_header('Cache-Control','no-store')
+            self.send_header('Content-Length',str(len(data)))
+            self.send_header('X-Content-Type-Options','nosniff')
+            self.send_header('Content-Security-Policy',"default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            if download:
+                self.send_header('Content-Disposition','attachment; filename='+download)
+            self.end_headers()
+            self.wfile.write(data)
+        def do_GET(self):
+            if not self.validhost(): return self.reply({},403)
+            if self.path=='/': return self.reply(panel)
+            if self.path=='/state': return self.reply(desk.state())
+            if self.path=='/summary.json': return self.reply(desk.summary(),download='llm4mor-cd.json')
+            if self.path=='/pairs.csv': return self.reply(csv_text(desk.pairs()).encode(),download='llm4mor-cd.csv',mime='text/csv')
+            return self.reply({},404)
+        def do_POST(self):
+            if (not self.validhost() or self.headers.get('X-Local-Token')!=token
+                 or self.headers.get_content_type()!='application/json'):
+                return self.reply(dict(ok=False,message='请刷新页面'),403)
+            try:
+                n=int(self.headers['Content-Length'] or 0)
+                if not 0<n<=16384: raise ValueError('请求长度异常')
+                data=json.loads(self.rfile.read(n))
+                if not isinstance(data,dict): raise ValueError('格式错误')
+                if self.path=='/preview': return self.reply(desk.preview(data))
+                if self.path=='/probe': return self.reply(desk.probe(data))
+                if self.path=='/detail': return self.reply(desk.detail(data))
+                if self.path=='/start':
+                    msg=desk.start(data)
+                elif self.path=='/stop':
+                    desk.stop.set()
+                    msg='本例返回后停止'
+                else: return self.reply({},404)
+                return self.reply(dict(ok=True,message=msg))
+            except (ValueError,TypeError,OSError) as e:
+                return self.reply(dict(ok=False,message=str(e)[:250]),400)
+    with ThreadingHTTPServer(('127.0.0.1',port),Handler) as server:
+        emit(f'请用浏览器打开 http://127.0.0.1:{port}/  ·  保持终端运行')
+        try: server.serve_forever()
+        except KeyboardInterrupt:
+            desk.stop.set()
+            emit('已停止接收新任务。')
+
+def main():
+    ap=argparse.ArgumentParser(description='C 改写 CP 与 D 改写 MIP 配对实验台')
+    ap.add_argument('mode',choices=['web','doctor','test'],nargs='?',default='web')
+    ap.add_argument('--port',type=int,default=8766)
+    ap.add_argument('--work',type=Path,default=Path.home()/'Work')
+    ap.add_argument('--data',type=Path)
+    ap.add_argument('--tag',default='cd-v2')
+    args=ap.parse_args()
+    if not 1<=args.port<=65535: ap.error('端口无效')
+    import re, highspy
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,70}',args.tag): ap.error('批次名请使用字母、数字、下划线或短横线')
+    if highspy.Highs().version()!='1.16.1':
+        raise ValueError('请使用上轮安装的 HiGHS 1.16.1，以免混用求解器版本。')
+    if args.mode=='test':
+        p=subprocess.run([sys.executable,'-EsB','-m','unittest','discover','-s',str(HERE),'-v'])
+        if p.returncode: sys.exit(p.returncode)
+    from selfcheck import demo
+    demo()
+    if args.mode=='test': return
+    work=args.work.expanduser().resolve()
+    data=(args.data or work/'data/miplib2017').expanduser().resolve()
+    root=work/'mip-rewrite-runs'/args.tag
+    root.mkdir(parents=True,exist_ok=True)
+    with (root/'.lock').open('a') as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: sys.exit('此批次已有工作台在运行。')
+        emit(f'结果另存于 {root}')
+        desk=Desk(root,data)
+        if args.mode=='doctor':
+            emit('本机试跑清单为 '+(', '.join(desk.pilot()) or '空')+'。每个有可用输入的档位选 1 例。')
+            for name, reason in desk.reason.items():
+                emit(f'{name}  {reason}')
+            return
+        serve(desk,args.port)
+if __name__=='__main__':
+    try: main()
+    except (ValueError,OSError,RuntimeError) as e: sys.exit(str(e))

@@ -1,0 +1,14 @@
+# Local campaign data, frozen histories and packaged builds
+*.json
+*.sha256
+*.csv
+*.pyz
+*.zip
+*.log
+.env
+*.sol
+runs/
+mip-rewrite-runs/
+data/
+__pycache__/
+node_modules/

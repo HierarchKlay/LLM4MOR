@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>C 与 D 配对实验 · LLM4MOR</title>
+<style>
+/*__STYLE__*/
+</style>
+</head>
+<body>
+<header>
+ <div class="wrap flex between">
+  <div class="flex logo">
+   <svg viewBox="0 0 32 32" width="29" height="29" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#124d48"/><path d="M7 23h6V13h6V8h6" stroke="#fff" stroke-width="2.7" fill="none"/><circle cx="8" cy="9" r="2.2" fill="#88d6b4"/><circle cx="24" cy="22" r="2.2" fill="#e8b469"/></svg>
+   LLM4MOR <span class="desk" id="desk">本地实验工作台</span>
+  </div>
+  <div class="flex export"><span class="status" id="live" role="status">读取中</span>
+   <a class="btn" href="/pairs.csv" download="llm4mor-cd.csv" data-run>配对 CSV</a>
+   <a class="btn" href="/summary.json" download="llm4mor-cd.json" data-run>导出摘要</a>
+  </div>
+ </div>
+</header>
+<main class="wrap">
+ <div class="flex between intro">
+  <div><h1>改写成 CP，还是保留 MIP？</h1><p id="scope" class="sub">读取历史 C 和待运行的 D</p></div>
+  <div class="facts flex"><span>单线程</span><span>种子 0</span><span>Gap 0</span><span>300 秒 / 候选</span></div>
+ </div>
+ <div class="layout" id="layout">
+  <section class="panel padded" id="frozen" hidden>
+   <h2>历史 C · 按资料档位查看</h2>
+   <p class="sub" id="frozenHelp"></p>
+   <div id="frozenTable"></div>
+   <p class="muted">P1 有 AMPL 和配套数据，P2 有建模源码或模板，P3 有描述或数据，P4 只有矩阵。档位依据历史索引划分。</p>
+  </section>
+  <form class="panel padded" id="form" autocomplete="off" data-run>
+   <div class="flex between"><h2>运行 D 组</h2><button class="minor" type="button" id="probe" disabled>测试 API 连接</button></div>
+   <div class="fields">
+    <label>API 基础地址<input type="text" id="base" spellcheck="false" placeholder="内网服务前缀，通常以 /v1 结尾" required></label>
+    <label>接口协议<select id="wire"><option value="chat">Chat Completions</option><option value="responses">Responses</option></select></label>
+    <label>模型标识<input type="text" id="model" spellcheck="false" placeholder="沿用上轮的实际部署名" required></label>
+    <label>API 密钥<input type="password" id="key" autocomplete="new-password" spellcheck="false" placeholder="仅用于本次请求"></label>
+    <label>输入材料<select id="context"><option value="matched">对齐历史 C · 矩阵按需查</option><option value="extended">增强 · 可追加查阅附件</option></select></label>
+    <label>运行范围<select id="mode"><option value="pilot">四档试跑</option><option value="selected">仅勾选的待运行项</option><option value="all">全部待运行项</option><option value="failed">只重试失败项</option></select></label>
+   </div>
+   <p class="muted" id="contextHelp"></p>
+   <div class="flex actions"><button class="primary" id="start" disabled>开始试跑</button><button type="button" id="stop" disabled>本例后停止</button></div>
+   <p id="modeHelp" class="muted"></p>
+   <p id="note" class="notice" hidden role="status"></p>
+  </form>
+  <section class="panel padded" aria-labelledby="pairTitle">
+   <div class="flex between">
+    <h2 id="pairTitle">C 与 D 配对结果</h2>
+    <div class="switch" role="group" aria-label="截点"><button id="s60" aria-pressed="false">60 秒</button><button id="s300" aria-pressed="true">300 秒</button></div>
+   </div>
+   <div class="flex between progress"><span class="sub" id="count">等待配对</span><span class="muted" id="counts"></span></div>
+   <div class="meter"><i id="done"></i><i id="issues"></i></div>
+   <p id="stage" class="muted" role="status"></p>
+   <div class="rule"></div>
+   <div id="compare"></div>
+   <div id="outcomes"></div>
+   <div class="muted" id="time"></div>
+  </section>
+ </div>
+ <details class="panel methods" id="breakdown">
+  <summary>比较口径与分层统计<span id="hint"></span></summary>
+  <div class="insight">
+   <div><h3>同一批算例，两条改写路线</h3>
+    <p>历史 C 使用 CP-SAT，D 使用 HiGHS。A 是原始 MPS 的历史参照，仅在详情显示。固定样本来自此前选中 CP 并保留了有效 C 记录的实例。结论只适用于这批样本。</p>
+    <p>两组按相同墙钟截点读取证明，计入各自展平、导出或读入及求解。生成与回验另列。证毕包括证明最优或不可行。只有共同证毕且时间可用才计算 D / C 时间比。回验通过只说明候选解满足原模型，仍需检查投影及保最优证明。</p>
+    <p id="inputInfo"></p>
+   </div>
+   <div><h3>保留范围与证毕情况</h3><div id="strata" class="scroll"></div><p>按任一方未改写、信息缺失、任一方仅保最优、双方保可行集的顺序归类。保留范围取自模型声明。</p></div>
+   <div><h3>均未证毕的算例</h3><div id="open" class="scroll"></div>
+   <p>目标与 Gap 只比较两边均已回验的解。界按原目标方向比较。相对 Gap = |目标 − 界| / max(1, |目标|)。</p></div>
+  </div>
+ </details>
+ <section class="panel records">
+  <div class="flex between tools">
+   <div class="flex"><h2>逐例对照</h2><span id="nrows" class="sub"></span></div>
+   <div class="flex filters">
+    <input id="search" type="search" placeholder="搜索名称或编号" aria-label="搜索算例">
+    <select id="tier" aria-label="档位"><option value="">全部档位</option><option>P1</option><option>P2</option><option>P3</option><option>P4</option></select>
+    <select id="filter" aria-label="配对结果">
+     <option value="">全部状态</option><option value="pending">待运行</option><option value="not_ready">输入未就绪</option>
+     <option value="both">双方证毕</option><option value="C_only">仅 C 证毕</option><option value="D_only">仅 D 证毕</option><option value="neither">均未证毕</option>
+     <option value="failed">失败或无效</option><option value="conflict">结论冲突</option><option value="unchanged">存在未改写</option><option value="optimality_only">仅保最优层</option><option value="mismatch">输入差异</option>
+    </select>
+   </div>
+  </div>
+  <div class="flex between tableline">
+   <p class="muted" id="tableInfo">筛选只影响下表。点击算例查看模型、证明、目标与界。</p>
+   <div class="flex" data-run><button class="plain" id="selectAll">勾选筛选内待运行项</button><button class="plain" id="clear">清空勾选</button><b id="picked" class="sub"></b></div>
+  </div>
+  <div class="scroll" id="list">
+   <table><thead><tr>
+    <th data-run><input type="checkbox" id="toggle" aria-label="切换当前筛选内的待运行项"></th><th>算例</th><th>档位</th>
+    <th class="c">C · CP-SAT</th><th class="d">D · HiGHS</th><th>配对结论</th><th>D / C 时间</th><th>D 补查</th><th>操作</th>
+   </tr></thead><tbody id="results"></tbody></table>
+   <p id="empty" hidden>没有符合筛选条件的算例。</p>
+  </div>
+ </section>
+ <footer id="foot" class="muted"></footer>
+</main>
+<dialog id="detail" aria-labelledby="title">
+ <div class="flex between cap"><div><h2 id="title"></h2><p class="muted" id="info"></p></div><button id="close" autofocus>关闭</button></div>
+ <nav class="flex" id="tabs"><button id="metrics">结果对照</button><button id="models">模型与证明</button><button id="input" data-run>首轮输入预览</button><button id="trace" data-run>调用记录</button></nav>
+ <div id="content"></div>
+</dialog>
+<script>
+'use strict';
+const token='__LOCAL_TOKEN__';
+const offline=null;
+/*__SCRIPT__*/
+</script>
+</body>
+</html>
