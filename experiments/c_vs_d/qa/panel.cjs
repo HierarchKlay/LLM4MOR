@@ -6,9 +6,19 @@ const url=process.argv[2],snapshot=process.argv[3],errors=[];
 assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(url));
 const virtualConsole=new VirtualConsole();
 virtualConsole.on('jsdomError',e=>errors.push(e.message));
-const load=html=>new JSDOM(html,{url,runScripts:'dangerously',virtualConsole,beforeParse(w){
+const load=(html,currentC)=>new JSDOM(html,{url,runScripts:'dangerously',virtualConsole,beforeParse(w){
  w.AbortSignal=AbortSignal;
- w.fetch=(path,options)=>{assert(path.startsWith('/')&&!path.startsWith('//'));return fetch(url+path,options)};
+ w.fetch=async(path,options)=>{
+  assert(path.startsWith('/')&&!path.startsWith('//'));
+  const res=await fetch(url+path,options);
+  // Simulate an existing C in one client without creating a new solve.
+  if(path==='/state'&&currentC){
+   const state=await res.json();
+   state.rows.find(r=>r.instance===currentC).C={status:'ERROR',valid:false};
+   return {ok:true,json:async()=>state};
+  }
+  return res;
+ };
  w.HTMLElement.prototype.scrollIntoView=()=>{};
  w.HTMLDialogElement.prototype.showModal=function(){this.open=true};
  w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new w.Event('close'))};
@@ -22,11 +32,13 @@ async function wait(fn){
  throw new Error(String(fn));
 }
 async function main(){
- const dom=load(await (await fetch(url)).text());
+ const html=await (await fetch(url)).text(),dom=load(html);
  const d=dom.window.document,$=id=>d.getElementById(id);
+ const extra=JSON.parse(process.env.TEST_extra);
  try{
   await wait(()=>d.querySelectorAll('#results tr').length===108);
   assert.equal($('context').value,'matched');
+  assert(!d.querySelector('#results .historyAction'));
   assert(!$('d0'));
   $('s60').click();assert($('tableInfo').textContent.includes('60 秒'));
   $('s300').click();$('filter').value='pending';$('filter').onchange();
@@ -57,7 +69,6 @@ async function main(){
 
   // The operator may cancel the dialog, then append ordinary and compressed
   // MPS names from a nested directory. Addition alone must not start a solve.
-  const extra=JSON.parse(process.env.TEST_extra);
   const names=()=>Array.from(d.querySelectorAll('#results .name'),el=>el.textContent);
   const showsExtras=()=>names().length===extra.length&&extra.every(n=>names().includes(n));
   await wait(()=>!$('openAdd').disabled);
@@ -100,8 +111,88 @@ async function main(){
   $('scopeAll').click();await wait(()=>names().length===108+extra.length);
   assert(extra.every(n=>names().includes(n))&&names().includes('mock-case-001'));
   $('scopeExtra').click();await wait(showsExtras);
+  // A renamed input can reuse records without starting either arm. Keep the
+  // filter and the selected D task even as C goes into and out of the queue.
+  assert.equal(d.querySelectorAll('#results .historyAction').length,extra.length);
+  const historyButton=()=>d.querySelector('#results .historyAction');
+  const candidatesReady=()=>!$('historyCandidates').hidden&&!$('historyLink').disabled;
+  const confirmHistory=async()=>{
+   assert(!$('historyConfirm').hidden);
+   assert($('historyImpact').textContent.includes('不会修改或删除原记录'));
+   $('historyApply').click();
+   await wait(()=>!$('historyDialog').open);
+   assert.equal($('search').value,extra[0]);
+   assert.equal($('picked').textContent,'已选 1');
+   assert(d.querySelector('#results input[type=checkbox]').checked);
+  };
+  $('search').value=extra[0];$('search').oninput();$('selectAll').click();
+  assert($('modeHelp').textContent.includes('C 1 项，D 1 项'));
+  historyButton().click();assert($('historyDialog').open);
+  $('historyScan').click();await wait(candidatesReady);
+  assert.equal($('linkArms').value,'AC');
+  for(const text of ['oldname','previous',process.env.TEST_model,'A 仅作参照','C 可关联'])
+   assert($('historyPreview').textContent.includes(text));
+  for(const text of [process.env.TEST_key,'private-archive.example','/old/home/experiment'])
+   assert(!$('historyDialog').textContent.includes(text));
+  $('historyLink').click();assert(!$('historyConfirm').hidden);
+  assert($('historyImpact').textContent.includes('跳过本批 C'));
+  $('historyBack').click();assert($('historyConfirm').hidden);
+  assert.equal(historyButton().textContent,'关联历史');
+  $('historyLink').click();await confirmHistory();
+  assert.equal(historyButton().textContent,'管理历史');
+  assert($('modeHelp').textContent.includes('C 0 项，D 1 项'));
+  assert($('modeHelp').textContent.includes('只补 D'));
+  assert(d.querySelector('#results .linkedMark').textContent.includes('历史 A 参照'));
+  d.querySelector('#results .name').click();
+  for(const text of ['A · 原 MIP（参照）','C · 历史 CP','oldname','previous','-3'])
+   assert($('content').textContent.includes(text));
+  $('input').click();await wait(()=>$('content').textContent.includes('规范 MiniZinc 主模型'));
+  assert($('content').textContent.includes('仅预览本批 D'));
+  assert(!$('content').querySelector('.switch button'));
+  $('close').click();
+  historyButton().click();assert($('linkedList').textContent.includes('previous'));
+  $('unlinkArms').value='C';$('historyUnlink').click();await confirmHistory();
+  assert($('modeHelp').textContent.includes('C 1 项，D 1 项'));
+  assert.equal(d.querySelector('#results .linkedMark').textContent,'历史 A 参照');
+  // Upload from disk instead of scanning. Only C remains available to add.
+  historyButton().click();
+  const report=JSON.parse(fs.readFileSync(process.env.TEST_history,'utf8'));
+  report.llm_model='another-model';
+  const perf=report.groups.C.performance;
+  perf.checkpoints=perf.checkpoints.filter(p=>p.seconds===300);
+  const file=new Blob([JSON.stringify(report)],{type:'application/json'});
+  Object.defineProperty($('historyFile'),'files',{configurable:true,value:[file]});
+  $('historyFile').dispatchEvent(new dom.window.Event('change'));await wait(candidatesReady);
+  assert.equal($('linkArms').value,'C');assert($('linkArms').disabled);
+  assert($('historyPreview').textContent.includes('模型标识不同'));
+  $('historyLink').click();
+  assert($('historySummary').textContent.includes('60 秒'));
+  assert($('historyImpact').textContent.includes('不计入配对'));
+  await confirmHistory();
+  assert($('modeHelp').textContent.includes('C 0 项，D 1 项'));
+  $('s60').click();assert($('results').textContent.includes('缺少截点'));
+  $('s300').click();assert(!$('results').textContent.includes('缺少截点'));
+  historyButton().click();assert.equal($('unlinkArms').value,'AC');
+  assert($('linkedList').textContent.includes('模型标识不同'));
+  $('historyUnlink').click();await confirmHistory();
+  assert.equal(historyButton().textContent,'关联历史');
+  assert($('modeHelp').textContent.includes('C 1 项，D 1 项'));
+  assert(!d.querySelector('#results .linkedMark'));
   assert.deepEqual(errors,[]);
  }finally{dom.window.close()}
+ const guarded=load(html,extra[0]);
+ try{
+  const $=id=>guarded.window.document.getElementById(id);
+  await wait(()=>$('results').children.length===108);
+  $('scopeExtra').click();$('search').value=extra[0];$('search').oninput();
+  $('results').querySelector('.historyAction').click();
+  assert($('historyGuard').textContent.includes('不能覆盖'));
+  $('historyScan').click();await wait(()=>!$('historyCandidates').hidden);
+  assert.equal($('linkArms').value,'A');
+  assert.equal($('linkArms').options.length,1);
+  $('closeHistory').click();assert(!$('historyDialog').open);
+  assert.deepEqual(errors,[]);
+ }finally{guarded.window.close()}
  if(snapshot){
   const page=load(fs.readFileSync(snapshot,'utf8')), $=id=>page.window.document.getElementById(id);
   try{
@@ -114,6 +205,6 @@ async function main(){
    assert.deepEqual(errors,[]);
   }finally{page.window.close()}
  }
- console.log('PASS · dashboard actions, input preview, model review, API probe, selection, paired status, trace, manual additions and cohort filters');
+ console.log('PASS · dashboard actions, input preview, model review, API probe, selection, paired status, trace, manual additions, cohort filters and read-only history links');
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

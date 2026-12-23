@@ -1,5 +1,6 @@
 """A localhost-only sidecar. It never modifies the old application or its runs."""
 import additions
+import history_links as archive
 import argparse, fcntl, hashlib, json, os, secrets, re, subprocess, sys, tempfile, threading, time, urllib.parse
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -100,7 +101,11 @@ def clean_export(rec):
     return out
 
 class Desk:
-    def __init__(self,root,data):
+    def __init__(self,root,data,history_dirs=()):
+        self.history_dirs=history_dirs
+        self.links={}
+        self.offers={}
+        self.busy_history=False
         self.root=root
         self.data=data.resolve()
         self.cases=dict(BY_NAME)
@@ -160,6 +165,11 @@ class Desk:
                 self.reason[name]='追加算例副本缺失或变更，请恢复原副本'
             for group in 'CD':
                 self.load_result(case,group)
+            linked=archive.restore(root/'added'/name/'history.json',case)
+            if linked:
+                if 'C' in linked and ('C',name) in self.results:
+                    raise ValueError('本批次已有同名 C 记录和历史 C 关联，请检查本地文件。')
+                self.links[name]=linked
         self.stage=self.check
         emit(self.stage)
 
@@ -231,6 +241,129 @@ class Desk:
                 self.busy_add=False
                 self.stage=f'已追加 {len(added)} 例，未添加 {len(issues)} 例。未运行求解。'
 
+    def decorate(self,case):
+        """Build a read-only view for scoring and exports. Workers receive the original case."""
+        linked=self.links.get(case['instance'])
+        if not linked:
+            return case
+        return dict(case,history={g:item['meta'] for g,item in linked.items()},
+                    **{g:item['run'] for g,item in linked.items()})
+
+    def history_case(self,name,require_source=True):
+        if not isinstance(name,str) or not self.cases.get(name,{}).get('extra'):
+            raise ValueError('只允许为手动追加的算例关联历史')
+        if require_source and name not in self.sources:
+            raise ValueError('追加算例副本未就绪，请恢复原输入')
+        return self.cases[name]
+
+    def history_scan(self,name,upload=None):
+        with self.lock:
+            self.available()
+            case=self.history_case(name)
+            self.busy_history=True
+        try:
+            if file_hash(self.sources[name])!=case['source_sha256']:
+                raise ValueError('批次副本已更改，请恢复原输入')
+            found,issues=[],[]
+            def collect(doc,label,digest,packaged=False):
+                options,errors=archive.candidates(case,doc,label,digest,packaged=packaged,review=self.review if packaged else None)
+                found.extend(options)
+                issues.extend(errors)
+            if upload is None:
+                collect(dict(format='llm4mor-cd-v2',protocol=POLICY,cases=CASES),
+                        archive.PACKAGED,POLICY['cohort_sha256'],True)
+                failed=0
+                for path,label in archive.sources(self.root.parent.parent,self.history_dirs,self.root):
+                    try:
+                        with path.open('rb') as stream:
+                            raw=stream.read(archive.MAX_BYTES+1)
+                        if len(raw)>archive.MAX_BYTES:
+                            failed+=1
+                            continue
+                        # Avoid parsing unrelated large result files.
+                        if case['source_sha256'].encode('ascii') not in raw:
+                            continue
+                        collect(archive.read_document(raw),label,hashlib.sha256(raw).hexdigest())
+                    except (OSError,ValueError,RecursionError):
+                        failed+=1
+                if failed:
+                    issues.append(f'{failed} 份文件过大、无法解析或读取，已跳过。')
+            else:
+                doc=archive.read_document(upload)
+                collect(doc,'手动选择',hashlib.sha256(upload).hexdigest())
+            if not found and not issues:
+                issues.append('未找到相同的原始 MPS 指纹。请选旧算例目录内的 report.json，核对文件是否经过修改或重压缩。')
+            snapshots={}
+            displayed=[]
+            seen=set()
+            for option in found:
+                view=archive.describe(option)
+                signature=archive.digest_of(option)
+                if signature in seen:
+                    continue
+                seen.add(signature)
+                token=secrets.token_hex(16)
+                snapshots[token]=option
+                notes=[view['notice']]
+                if 'C' in option['records']:
+                    meta=option['records']['C']['meta']
+                    if self.profile and meta['model'] and self.profile['model']!=meta['model']:
+                        notes.append('模型标识与本批不同，只展示不计胜负')
+                    if self.profile and meta['protocol']['context']!=self.profile['context']:
+                        notes.append('取材模式与本批不同，只展示不计胜负')
+                if view['source']==archive.PACKAGED:
+                    notes.append('同一输入也在固定样本中，合并查看时请避免重复计数')
+                displayed.append(dict(view,id=token,notice='。'.join(n for n in notes if n)))
+            with self.lock:
+                self.offers[name]=snapshots
+            return dict(ok=True,options=displayed,issues=list(dict.fromkeys(issues))[:12])
+        finally:
+            with self.lock:
+                self.busy_history=False
+
+    def history_change(self,data,unlink):
+        name,arms=data.get('instance'),data.get('arms')
+        with self.lock:
+            self.available()
+            case=self.history_case(name,not unlink)
+            if arms not in ('A','C','AC'):
+                raise ValueError('请选择 A、C 或 A + C')
+            after=dict(self.links.get(name,{}))
+            if unlink:
+                if any(g not in after for g in arms):
+                    raise ValueError('关联已变化，请刷新页面核对')
+                for g in arms:
+                    del after[g]
+            else:
+                token=data.get('id')
+                option=self.offers.get(name,{}).get(token) if isinstance(token,str) else None
+                if not option or any(g not in option['records'] for g in arms):
+                    raise ValueError('候选已失效或所选组不可用，请重新查找')
+                if any(g in after or (g,name) in self.results for g in arms):
+                    raise ValueError('所选组已有结果或历史关联，当前记录不会被覆盖')
+                if file_hash(self.sources[name])!=case['source_sha256']:
+                    raise ValueError('输入副本已更改，无法关联')
+                when=archive.timestamp()
+                for g in arms:
+                    item=option['records'][g]
+                    after[g]=dict(item,meta=dict(item['meta'],linked_at=when))
+            previous=self.links.get(name,{})
+            self.links[name]=after
+            try:
+                report=self.summary()
+                archive.store(self.root/'added'/name/'history.json',case,after)
+            except Exception:
+                self.links[name]=previous
+                raise
+            self.offers.pop(name,None)
+            msg=f'{name} · '+('已解除 ' if unlink else '已关联历史 ')+ ' + '.join(arms)+'。原记录保留，未提交求解。'
+            self.stage=msg
+            try:
+                save_json(self.root/'mip-rewrite-summary.json',report)
+            except OSError:
+                msg+=' 汇总文件未写入，请检查磁盘并从页面重新导出。'
+            return dict(ok=True,message=msg)
+
     def pilot(self):
         return [PILOT[t] if PILOT.get(t) in names else min(names,key=lambda n:BY_NAME[n]['matrix']['n_nonzeros'])
                 for t in ('P3','P4','P2','P1')
@@ -239,11 +372,13 @@ class Desk:
     def reference_input(self,name):
         if name in BY_NAME:
             return self.review.get(name)
+        if 'C' in self.links.get(name,{}):
+            return self.links[name]['C']['meta'].get('sampling')
         return self.results.get(('C',name),{}).get('sampling')
 
     def pairs(self):
         with self.lock:
-            cases=list(self.cases.values())
+            cases=[self.decorate(c) for c in self.cases.values()]
             report=analyze(cases,self.results,self.sources)
             aligned=[]
             for c in cases:
@@ -271,6 +406,16 @@ class Desk:
                 row={k:c[k] for k in ('id','instance','tier','subtier','matrix','origin','indexed') if k in c}
                 row.update(ready=name in self.sources,reason=self.reason.get(name,''),extra=bool(c.get('extra')),
                            A=None,C=None,D=None,history_files=c.get('evidence_count'))
+                links=self.links.get(name,{})
+                if links:
+                    row['history']={g:item['meta'] for g,item in links.items()}
+                    for g,item in links.items():
+                        run=item['run']
+                        row[g]=group_view(run)
+                        row[g].update(historical=True,original_objective=run.get('original_objective'),
+                                      original_bound=run.get('original_bound'))
+                        if g=='A':
+                            row[g]['snapshots']=run['performance']['checkpoints']
                 if not row['extra']:
                     row['A']=group_view(c['A'])
                     row['A']['snapshots']=c['A']['performance']['checkpoints']
@@ -293,7 +438,7 @@ class Desk:
                         fixed_count=len(CASES),extra_count=len(rows)-len(CASES),
                         active=self.active,pilot=self.pilot(),tag=self.root.name,revision=REVISION,
                         stopping=self.running and self.stop.is_set(),
-                        preparing=self.busy_preview or self.busy_probe or self.busy_add)
+                        preparing=self.busy_preview or self.busy_probe or self.busy_add or self.busy_history)
 
     def summary(self):
         with self.lock:
@@ -303,6 +448,7 @@ class Desk:
                                     'dzn_sha256','origin','indexed') if k in c}
                 name=c['instance']
                 r.update(ready=name in self.sources,extra=bool(c.get('extra')))
+                r=self.decorate(r)
                 for group in ('CD' if r['extra'] else 'D'):
                     rec=self.results.get((group,name))
                     if rec:
@@ -320,6 +466,9 @@ class Desk:
         expected={}
         if case.get('extra'):
             sibling=self.results.get(('D' if group=='C' else 'C',name),{})
+            if group=='D' and 'C' in self.links.get(name,{}):
+                stats=self.reference_input(name) or {}
+                expected={k:stats[k] for k in ('first_task_sha256','sha256') if k in stats}
             if sibling.get('valid'):
                 stats=sibling.get('sampling') or {}
                 expected={k:stats[k] for k in ('first_task_sha256','sha256') if k in stats}
@@ -330,7 +479,7 @@ class Desk:
                     models=str(self.models) if indexed and self.models else None)
 
     def available(self):
-        if self.running or self.busy_preview or self.busy_probe or self.busy_add:
+        if self.running or self.busy_preview or self.busy_probe or self.busy_add or self.busy_history:
             raise ValueError('工作台正在处理任务，请稍后重试')
 
     def preview(self,data):
@@ -343,6 +492,8 @@ class Desk:
             group=data.get('group','D')
             if group!='D' and not (group=='C' and self.cases[name].get('extra')):
                 raise ValueError('只能预览追加算例的 C 和全部算例的 D')
+            if group=='C' and 'C' in self.links.get(name,{}):
+                raise ValueError('历史 C 没有本批次的生成任务')
             self.busy_preview=True
         try:
             # Isolate large parsing jobs from the server and release their memory at exit.
@@ -380,6 +531,10 @@ class Desk:
             raise ValueError('无效的算例')
         trials=self.trials('C',name) if self.cases[name].get('extra') else []
         c=self.review.get(name)
+        if 'C' in self.links.get(name,{}):
+            old=self.links[name]['C']['meta']['original']
+            if old in BY_NAME and BY_NAME[old]['source_sha256']==self.cases[name]['source_sha256']:
+                c=self.review.get(old)
         if trials:
             last=trials[-1]
             c=dict(claim={k:last[k] for k in ('kind','mapping','justification')},model=last['model'])
@@ -434,6 +589,7 @@ class Desk:
                     raise ValueError('请先勾选当前范围内的算例')
             todo=[(arm,n) for n in dict.fromkeys(names) if n in allowed and n in self.sources
                   for arm in g if (arm=='D' or self.cases[n].get('extra'))
+                  and arm not in self.links.get(n,{})
                   and not self.results.get((arm,n),{}).get('valid')
                   and ((mode=='failed') == ((arm,n) in self.results))]
             if not todo:
@@ -547,6 +703,11 @@ def serve(desk,port):
             try:
                 url=urllib.parse.urlsplit(self.path)
                 n=int(self.headers['Content-Length'] or 0)
+                if url.path=='/history/file' and self.headers.get_content_type()=='application/octet-stream':
+                    if not 0<n<=archive.MAX_BYTES:
+                        raise ValueError('请选择非空的逐例 JSON 文件，最大 64 MiB')
+                    name=urllib.parse.parse_qs(url.query).get('instance',[''])[0]
+                    return self.reply(desk.history_scan(name,self.rfile.read(n)))
                 if url.path=='/upload' and self.headers.get_content_type()=='application/octet-stream':
                     raw=urllib.parse.parse_qs(url.query).get('name',[''])[0]
                     additions.stem(raw,True)
@@ -565,6 +726,9 @@ def serve(desk,port):
                 if not 0<n<=131072: raise ValueError('请求长度异常')
                 data=json.loads(self.rfile.read(n))
                 if not isinstance(data,dict): raise ValueError('格式错误')
+                if self.path=='/history/scan': return self.reply(desk.history_scan(data.get('instance')))
+                if self.path in ('/history/link','/history/unlink'):
+                    return self.reply(desk.history_change(data,self.path.endswith('/unlink')))
                 if self.path=='/add': return self.reply(desk.add(data))
                 if self.path=='/choices': return self.reply(desk.choices())
                 if self.path=='/preview': return self.reply(desk.preview(data))
@@ -592,6 +756,8 @@ def main():
     ap.add_argument('--port',type=int,default=8766)
     ap.add_argument('--work',type=Path,default=Path.home()/'Work')
     ap.add_argument('--data',type=Path)
+    ap.add_argument('--history-dir',type=Path,action='append',default=[],
+                    help='旧 runs、批次或单例目录，可多次指定')
     ap.add_argument('--tag',default='cd-v2')
     args=ap.parse_args()
     if not 1<=args.port<=65535: ap.error('端口无效')
@@ -613,7 +779,11 @@ def main():
         try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: sys.exit('此批次已有工作台在运行。')
         emit(f'结果另存于 {root}')
-        desk=Desk(root,data)
+        history_dirs=[p.expanduser().resolve() for p in args.history_dir]
+        for path in history_dirs:
+            if not path.is_dir():
+                raise ValueError(f'历史目录不存在，--history-dir 应指定目录 {path}')
+        desk=Desk(root,data,history_dirs)
         if args.mode=='doctor':
             emit('本机试跑清单为 '+(', '.join(desk.pilot()) or '空')+'。每个有可用输入的档位选 1 例。')
             for name, reason in desk.reason.items():

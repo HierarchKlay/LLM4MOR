@@ -1,5 +1,6 @@
 """Optional developer-only UI validation with Node and jsdom installed."""
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,8 +11,9 @@ import threading
 from zipfile import ZipFile
 
 
-def extra_fixtures(app):
+def extra_fixtures(app,kit):
     """Place synthetic MPS files under the private fixture's instances tree."""
+    from test_history import archived, report
     with ZipFile(app) as archive:
         demo=archive.read('demo.mps')
     folder=app.parent/'data/miplib2017/instances/dom-fixtures'
@@ -24,13 +26,25 @@ def extra_fixtures(app):
             (folder/(n+'.mps.gz')).write_bytes(gzip.compress(payload,mtime=0))
         else:
             (folder/(n+'.mps')).write_bytes(payload)
-    return names
+    # Give the first test case a matching C and A recorded under a different name.
+    # Convert only the synthetic local file and keep this old run outside the campaign.
+    source=folder/(names[0]+'.mps')
+    result=subprocess.run([kit/'python/bin/python3','-IB','-c',
+        'import json, pathlib, sys; sys.path.insert(0,sys.argv[1]); '
+        'from mip_to_cp.mps import read_mps; instance=read_mps(pathlib.Path(sys.argv[2])); '
+        'instance.write_linear(pathlib.Path("history-canonical")); print(json.dumps(instance.describe()))',
+        app,source],cwd=app.parent,check=True,capture_output=True)
+    item=dict(matrix=json.loads(result.stdout),source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+              dzn_sha256=hashlib.sha256((app.parent/'history-canonical/instance.dzn').read_bytes()).hexdigest())
+    path=archived(app.parent,'previous',report(item,'oldname','-3'))
+    return names,path
 
 
 def main():
     from test_office import HTTPServer, MockHandler, SECRET, fixture, running
     with tempfile.TemporaryDirectory() as tmp, HTTPServer(('127.0.0.1', 0), MockHandler) as api:
-        app=fixture(Path(tmp), Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+        kit=Path(sys.argv[2]).resolve()
+        app=fixture(Path(tmp), Path(sys.argv[1]).resolve(), kit)
         api.tasks,api.errors,api.probes=[],[],0
         api.reject=api.malformed=api.source=False
         api.arrived,api.release=threading.Event(),threading.Event()
@@ -38,10 +52,12 @@ def main():
         threading.Thread(target=api.serve_forever,daemon=True).start()
         try:
             with running(app,api) as desk:
-                names=extra_fixtures(app)
+                names,path=extra_fixtures(app,kit)
+                original=path.read_bytes()
                 env=dict(os.environ,TEST_base=desk.settings['base_url'],TEST_model=desk.settings['model'],
-                         TEST_key=SECRET,TEST_extra=json.dumps(names))
-                subprocess.run(['node',Path(__file__).with_name('panel.cjs'),desk.url,*sys.argv[3:]],env=env,check=True,timeout=50)
+                         TEST_key=SECRET,TEST_extra=json.dumps(names),TEST_history=str(path))
+                subprocess.run(['node',Path(__file__).with_name('panel.cjs'),desk.url,*sys.argv[3:]],env=env,check=True,timeout=75)
+                assert path.read_bytes()==original
                 state=desk.idle()
                 added={r['instance']:r for r in state['rows'] if r.get('extra')}
                 assert set(added)==set(names)

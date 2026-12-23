@@ -144,3 +144,24 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:365px;overfl
 .addActions{margin-top:18px}
 .addActions p{min-width:150px;flex:1}
 @media(max-width:670px){.sampleBar{padding:10px}.sampleBar .switch{flex-wrap:wrap}.sampleBar .switch button{font-size:12px;padding:4px 7px}.addBody{padding:5px 13px 15px}.sampleBar #openAdd{width:100%}}
+#historyDialog{width:min(685px,96%)}
+#historyDialog .cap{position:sticky;top:0;background:white;border-bottom:1px solid var(--line);z-index:1}
+.historyBody{padding:16px 23px 22px;overflow-wrap:anywhere}
+.historyBody section+section:not([hidden]),#historyGuard:not([hidden])+#historySources{margin-top:15px}
+.historyBody h3,.historyBody label{font-size:15px;font-weight:640;color:var(--ink);display:block;margin-bottom:5px}
+.historyBody .scroll{margin:9px 0}
+.historyBody td,.historyBody th{padding:8px;white-space:nowrap}
+.historyActions{margin:10px 0}
+.historyActions :is(input,select){flex:1;min-width:155px;font-size:13px}
+.historySource{border:1px solid var(--line);background:var(--pale);padding:10px 12px;margin:8px 0;border-radius:8px}
+.historySource strong{font-size:13px;display:block}
+.historySource p{font-size:12px;margin:3px 0 0!important}
+#historyIssues{max-height:130px;overflow:auto}
+#historyConfirm .historyActions{justify-content:flex-end;margin-bottom:0}
+#historyPreview .historyState{margin:6px 0}
+#historyPreview .historyState span{margin-right:6px}
+#historyChoice{font-size:13px}
+#historyLinkActions select:disabled,#linkedSection select:disabled{opacity:1}
+#list .historyAction{margin-left:3px}
+#list .linkedMark{color:var(--brand)}
+@media(max-width:670px){.historyBody{padding:12px 13px 16px}.historyActions #historyFile{flex-basis:100%}.historyActions #historyScan+span{display:none}.historyBody td,.historyBody th{padding:6px}.historyBody .historyActions{gap:7px}}

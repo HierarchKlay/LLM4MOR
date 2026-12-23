@@ -79,7 +79,7 @@
   <summary>比较口径与分层统计<span id="hint"></span></summary>
   <div class="insight">
    <div><h3>同一批算例，两条改写路线</h3>
-    <p>C 使用 CP-SAT，D 使用 HiGHS。固定样本沿用历史 C，详情保留 A 参照。手动追加的算例跳过路线选择，从同一份 MPS 独立生成 C 和 D，不补造 A。两批样本的来源和选取方式不同，建议分别报告。</p>
+    <p>C 使用 CP-SAT，D 使用 HiGHS。固定样本沿用历史 C。追加算例可分别生成 C 和 D，也可在表格中关联历史结果。A 仅作参照。关联的 C 会跳过生成和求解，仅在可比截点与 D 配对。两批样本的选取方式不同，建议分别报告。</p>
     <p>两组按相同墙钟截点读取证明，计入各自展平、导出或读入及求解。生成与回验另列。证毕包括证明最优或不可行。只有共同证毕且时间可用才计算 D / C 时间比。回验通过只说明候选解满足原模型，仍需检查投影及保最优证明。</p>
     <p id="inputInfo"></p>
    </div>
@@ -131,13 +131,63 @@
   </div>
   <div class="rule"></div>
   <label for="addFiles">或直接选择本机文件</label>
-  <p class="muted">可多选纯整数 .mps 和 .mps.gz。直接选文件只读矩阵。希望取用索引资料时，请按名称添加。</p>
+  <p class="muted">可多选纯整数 .mps 和 .mps.gz。直接选文件只读矩阵。希望取用索引资料时，请按名称添加。已有 A 或 C 成绩的算例，添加后可在表格中点「关联历史」。</p>
   <input id="addFiles" type="file" accept=".mps,.mps.gz,.gz" multiple>
   <p class="notice" id="addResult" role="status" hidden></p>
   <div class="flex between addActions">
    <p class="muted">仅在本机校验并保存副本。添加时不请求模型，不启动求解。</p>
    <button class="primary" id="submitAdd" disabled>校验并添加</button>
   </div>
+ </div>
+</dialog>
+<dialog id="historyDialog" aria-labelledby="historyTitle" data-run>
+ <div class="flex between cap">
+  <div><h2 id="historyTitle">关联历史</h2><p class="sub" id="historyTarget"></p></div>
+  <button id="closeHistory" class="minor">关闭</button>
+ </div>
+ <div class="historyBody">
+  <div id="historyBrowse">
+   <section id="linkedSection" hidden>
+    <h3>已关联的历史记录</h3>
+    <div id="linkedList"></div>
+    <div class="flex historyActions">
+     <select id="unlinkArms" aria-label="选择解除的组别"></select>
+     <button id="historyUnlink" class="minor">解除关联</button>
+    </div>
+    <p class="muted">更换来源前请先解除对应组的关联。原记录和本批求解结果都会保留。</p>
+   </section>
+   <p id="historyGuard" class="notice" hidden></p>
+   <section id="historySources">
+    <h3>查找旧结果</h3>
+    <p class="sub">扫描办公机的历史批次，或选择旧的 report.json、完整摘要 JSON。只在本机核对，确认关联前不会改变结果。</p>
+    <div class="flex historyActions">
+     <button class="minor" id="historyScan">扫描本机历史</button>
+     <span class="muted">或</span>
+     <input id="historyFile" type="file" accept=".json,application/json" aria-label="选择旧报告或完整摘要">
+    </div>
+    <p class="muted">A 是原 MIP 参照，只在详情中查看。C 是 CP 改写结果，关联后不再运行本例的 C。</p>
+   </section>
+   <section id="historyCandidates" hidden>
+    <label for="historyChoice" id="historyChoiceLabel">选择历史记录</label>
+    <select id="historyChoice"></select>
+    <div id="historyPreview"></div>
+    <div class="flex historyActions" id="historyLinkActions">
+     <select id="linkArms" aria-label="选择要关联的组别"></select>
+     <button id="historyLink" class="primary">核对关联</button>
+    </div>
+   </section>
+   <div id="historyIssues" class="notice error" hidden></div>
+  </div>
+  <div id="historyConfirm" hidden>
+   <h3 id="historyDecision"></h3>
+   <div id="historySummary"></div>
+   <p id="historyImpact" class="sub"></p>
+   <div class="flex historyActions">
+    <button class="minor" id="historyBack">返回</button>
+    <button class="primary" id="historyApply">确认关联</button>
+   </div>
+  </div>
+  <p class="notice" id="historyStatus" role="status" hidden></p>
  </div>
 </dialog>
 <dialog id="detail" aria-labelledby="title">

@@ -160,15 +160,24 @@ def _terminal(run):
 def _row(case, results, ready, cutoff):
     extra = bool(case.get('extra'))
     name = case['instance']
-    groups = 'CD' if extra else 'D'
+    history = case.get('history') or {}
+    linked = history.get('C') if extra else None
+    groups = 'CD' if extra and not linked else 'D'
     records = {g: results.get((g, name)) for g in groups}
-    c_run = _last(records['C']) if extra else case.get('C') or {}
+    c_run = _last(records['C']) if 'C' in records else case.get('C') or {}
     d_run = _last(records['D'])
     c, d = _snapshot(c_run, cutoff), _snapshot(d_run, cutoff)
     sense = (case.get('matrix') or {}).get('sense')
     row = dict(cohort='extra' if extra else 'fixed', tier=case.get('tier'), sense=sense,
                C=c, D=d, stratum=_stratum(c, d),
                D_over_C=None, **{k + '_winner': None for k in METRICS})
+
+    for arm in ('A','C'):
+        source = history.get(arm) or {}
+        row[arm+'_source'] = ('linked' if source else 'fixed' if not extra else
+                              'local' if arm=='C' and c_run else '')
+        row[arm+'_original'] = source.get('original','')
+        row[arm+'_batch'] = source.get('batch','')
 
     def finish(code, reason=''):
         return dict(row, code=code, reason=reason)
@@ -198,13 +207,31 @@ def _row(case, results, ready, cutoff):
     if missing:
         return finish('pending', '等待 ' + '、'.join(missing) + ' 组运行')
     minimize = sense == 'min'
-    if extra:
+    if linked:
+        if any(linked.get(k)!=case.get(k) or not case.get(k) for k in ('source_sha256','dzn_sha256')):
+            return finish('failed','历史 C 与当前输入指纹不一致')
+        pc, pd = linked.get('protocol') or {}, records['D']['protocol']
+        if any(pc.get(k)!=pd.get(k) for k in ('clock','seconds','workers','seed','rel_gap','abs_gap','context')):
+            return finish('failed','历史 C 与当前 D 的求解参数或取材口径不同')
+        model=records['D'].get('llm_model')
+        if model and linked.get('model') and model!=linked['model']:
+            return finish('failed','历史 C 和 D 的模型标识不同，结果仅供查看')
+        sc, sd = linked.get('sampling') or {}, records['D'].get('sampling') or {}
+        if any(sc.get(k) and sc[k]!=sd.get(k) for k in ('first_task_sha256','sha256')):
+            return finish('failed','历史 C 与 D 的已记录采样指纹不一致')
+    if extra and not linked:
         pc, pd = records['C']['protocol'], records['D']['protocol']
         if any(pc.get(k) != pd.get(k) for k in ('workers', 'jobs', 'seed', 'rel_gap', 'abs_gap', 'context')):
             return finish('failed', 'C 与 D 的求解参数或取材口径不一致')
         sc, sd = (records[g].get('sampling') or {} for g in 'CD')
         if any(not sc.get(k) or sc.get(k) != sd.get(k) for k in ('first_task_sha256', 'sha256')):
             return finish('failed', 'C 与 D 的首轮输入或可查附件指纹缺失或不一致')
+    if extra:
+        if 'A' in history:
+            for arm, run in [('C',c_run),('D',d_run)]:
+                issue = _inconsistent(_terminal(case['A']), _terminal(run), minimize)
+                if issue:
+                    return finish('conflict','历史 A 与 '+arm+' 冲突 · '+issue)
         issue = _inconsistent(_terminal(c_run), _terminal(d_run), minimize)
         if issue:
             return finish('conflict', issue)
@@ -285,7 +312,7 @@ def csv_text(report):
     """UTF-8 with BOM. Keep original-unit rational numbers as text in the CSV."""
     buf = StringIO(newline='')
     writer = csv.writer(buf)
-    keys = ['cohort', 'tier', 'sense', 'code', 'reason', 'stratum', 'D_over_C'] + [m + '_winner' for m in METRICS]
+    keys = ['cohort', 'A_source', 'A_original', 'A_batch', 'C_source', 'C_original', 'C_batch', 'tier', 'sense', 'code', 'reason', 'stratum', 'D_over_C'] + [m + '_winner' for m in METRICS]
     writer.writerow(['instance', 'seconds'] + keys + [g + '_' + k for g in 'CD' for k in FIELDS])
     for cutoff, block in report.items():
         for name, row in block['rows'].items():
