@@ -73,6 +73,16 @@ python3 llm4mor-cd.pyz --work ~/Work --data ~/Work/data/miplib2017 --tag matched
 - **输入核对** 只比较两组都有记录并且含义相同的取材字段。固定历史 C 可核对规范主模型、结构摘要和辅助资料数量。历史 C 的源码指纹属于改写后的输出，不能用来判断 D 的可查附件是否相同。即使三项都一致，也无法据此证明附件全文相同。两组均在本批新生成时仍会核对首轮用户消息和可查附件的指纹。
 - 旧版追加算例和历史关联工作台可能把固定 C 的输出模型指纹与 D 的辅助资料指纹混比，导致误报。修正版逐例显示实际不同的字段。主配对成绩和求解计时不受此显示问题影响。切换时等旧任务结束，保留原 `--work`、`--data`、`--tag` 参数。打开新页面即可重新核对已有成绩，无须重跑。旧导出不会自动更新，需要时在网页重新导出 JSON 摘要。
 
+## D 的建模检查未通过时
+
+旧版提示 `Use only declarative linear constraints...` 表示这一轮候选在编译前命中了禁用词。D 只接受约定的线性 MiniZinc 子集。自定义 `predicate`、`function`、`output`、`assert` 和搜索指令等都可能触发同一条消息。这个检查不判断原 MPS 是否可行。最终候选若在这里被拦下，D 记为失败，不参与 C/D 胜负和加速比统计。
+
+1. 等正在运行的任务完成或点 **当前任务后停止** 并等到结果保存。退出旧服务，按原来的 `--work`、`--data` 和 `--tag` 启动新版。无需为诊断重跑算例。
+2. 点算例名 → **调用记录**，看 D 每轮的关键词、行列和代码片段。**模型与证明** 显示最后一轮。行号从候选文件的第 1 行开始。旧记录从同次提交、同一轮的 `input/llm/attempt-NNN/candidate.mzn` 在内存中补充位置。文件缺失或无法定位时保留旧提示，历史记录保持原样。
+3. 如需重新生成，在对应样本范围选 D 和 **只重试失败项**，先核对任务数。它会提交该范围内该组的所有失败项，保留旧提交目录，按最新提交计分。重试会调用配置的模型。只看记录不调用 API。
+
+已有批次的 D 首轮系统提示保持原文，预览和导出沿用原指纹。新批次的 D 提示改为用固定参数的布尔表达式或 `forall` 内联核对结构，条件不满足时保留原约束。两种批次后续若首轮遇到这类拦截，在原有的一次自动修复额度内会收到具体关键词、行列和改写建议。该次提交的 JSON 摘要会记录 `D.protocol.guard_feedback = keyword-v1`。修复建议不含历史分数。程序不删除约束，也不放宽接受条件。
+
 ## 输入、改写与核对
 
 基于 r2-select 的输入处理代码在 impl/mip_to_cp 中单独固定，避免历史协议随主工作台更新。两个模式均以原始 MPS 生成完整规范模型和有理数无损转换后的 DZN，核对 MPS 与 DZN 的 SHA-256。选择和生成过程不接收参考答案、历史成绩、C 改写源码或模型复盘。历史 C 的知识与提示不直接搬进 D 的线性优化任务。
@@ -95,6 +105,7 @@ python3 fixture.pyz test
 python3 qa/test_office.py fixture.pyz --kit ~/Work/tools/mipcp-linux-x64
 python3 qa/test_add.py fixture.pyz --kit ~/Work/tools/mipcp-linux-x64
 python3 qa/test_history.py fixture.pyz --kit ~/Work/tools/mipcp-linux-x64
+python3 qa/test_guard.py fixture.pyz --kit ~/Work/tools/mipcp-linux-x64
 python3 build.py --from-pyz /path/to/llm4mor-cd.pyz -o rebuilt.pyz
 ```
 

@@ -11,11 +11,19 @@ const load=(html,currentC)=>new JSDOM(html,{url,runScripts:'dangerously',virtual
  w.fetch=async(path,options)=>{
   assert(path.startsWith('/')&&!path.startsWith('//'));
   const res=await fetch(url+path,options);
-  // Simulate an existing C in one client without creating a new solve.
+  // Simulate an existing C and a D guard failure without an additional solve.
+  const rejection={status:'ERROR',valid:false,guard_issue:{keyword:'predicate',line:2,column:1},
+                   reason:'候选模型第 2 行第 1 列命中禁用词 predicate。'};
   if(path==='/state'&&currentC){
    const state=await res.json();
    state.rows.find(r=>r.instance===currentC).C={status:'ERROR',valid:false};
+   state.rows.find(r=>r.instance===currentC).D=rejection;
    return {ok:true,json:async()=>state};
+  }
+  if(path==='/detail'&&currentC){
+   const detail=await res.json();
+   detail.D=[{...rejection,model:'% before\npredicate p() = true;\n% <b>after</b>'}];
+   return {ok:true,json:async()=>detail};
   }
   return res;
  };
@@ -189,6 +197,17 @@ async function main(){
   const $=id=>guarded.window.document.getElementById(id);
   await wait(()=>$('results').children.length===108);
   $('scopeExtra').click();$('search').value=extra[0];$('search').oninput();
+  assert($('results').textContent.includes('建模检查未通过'));
+  assert($('results').textContent.includes('predicate · 第 2 行'));
+  $('results').querySelector('.name').click();
+  assert($('content').textContent.includes('第 2 行第 1 列'));
+  for(const tab of ['trace','models']){
+   $(tab).click();
+   await wait(()=>$('content').textContent.includes('被拦截的候选模型片段'));
+   const code=$('content').querySelector('details[open] pre').textContent;
+   assert(code.includes('2  predicate p() = true;')&&code.includes('3  % <b>after</b>'));
+  }
+  $('close').click();
   $('results').querySelector('.historyAction').click();
   assert($('historyGuard').textContent.includes('不能覆盖'));
   $('historyScan').click();await wait(()=>!$('historyCandidates').hidden);

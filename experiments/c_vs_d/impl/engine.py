@@ -32,12 +32,20 @@ for case in CASES:
                 or not _admissible(old)):
             raise ValueError('历史结果不符合配对协议，请核对清单')
 PROMPT = (HERE/'mip_prompt.txt').read_text()
+LEGACY_PROMPT = (HERE/'mip_prompt_v2.txt').read_text()
 REVISION = 'C-D-2.0'
 POLICY = dict(primary_pair='C_D', cohort_sha256=file_hash(HERE/'cases.json'), seconds=300, workers=1, jobs=1, seed=0, rel_gap=0, abs_gap=0,
               clock='engine_input_wall', log_level='detail', llm_timeout=180, llm_retries=3,
               max_repairs=1, matrix_context='summary', max_queries_per_attempt=4,
               prompt_sha256=file_hash(HERE/'mip_prompt.txt'), historical_routing='fixed',
               historical_feedback=False, adapter=REVISION, compiler='MiniZinc -O0 / linear FlatZinc JSON')
+LEGACY_POLICY = dict(POLICY,prompt_sha256=file_hash(HERE/'mip_prompt_v2.txt'))
+
+def system_prompt(group,legacy):
+    if group=='C':
+        return CP_PROMPT
+    return LEGACY_PROMPT if legacy else PROMPT
+
 def emit(s):
     print(s, flush=True)
 
@@ -71,6 +79,39 @@ def prepare_input(source,case,target):
         raise RuntimeError('DZN 指纹与历史记录不一致，停止本例。')
     return model,summary
 
+LEGACY_GUARD_REASON='Use only declarative linear constraints. No files, output, search directives or user functions.'
+_BLOCKED=frozenset(('include output predicate function annotation file_path trace read_int read_ints '
+    'read_string read_float read_bool read_line read_data read_file write_file abort assert '
+    'warm_start seq_search int_search float_search').split())
+
+class GuardViolation(ValueError):
+    """Only the matched reserved word and its coordinates may enter feedback."""
+    def __init__(self,word,line,column):
+        self.issue=dict(keyword=word,line=line,column=column)
+        if word in ('predicate','function','assert'):
+            tip='用固定参数的布尔表达式内联检查结构，条件不满足时保留原约束。'
+        elif word in ('annotation','warm_start','seq_search','int_search','float_search'):
+            tip='去掉搜索指令和注解，保留原始 solve 语句。'
+        else:
+            tip='仅保留声明和线性约束，移除输入输出、外部文件和调试操作。'
+        super().__init__(f'候选模型第 {line} 行第 {column} 列命中禁用词 {word}。本轮在编译前被拦截，未启动 HiGHS。'+tip)
+
+    def feedback(self):
+        word=self.issue['keyword']
+        where='model.mzn:{line}.{column}'.format(**self.issue)
+        return (f'D guard: {word} is forbidden at {where}. '
+                'Inline all checks on fixed parameters with bool expressions or forall. '
+                'Retain the original rows if the check is false. Do not define a predicate or function, '
+                'use assert, trace, output, includes, file access, annotations or search directives. '
+                'Keep the canonical declarations through x, objective and solve. Return the complete linear model.')
+
+def guard_violation(source):
+    for m in _MZN_TOKENS.finditer(source):
+        if m.lastgroup=='name' and m[0] in _BLOCKED:
+            return GuardViolation(m[0],source.count('\n',0,m.start())+1,
+                                  m.start()-source.rfind('\n',0,m.start()))
+    return None
+
 def guard(canonical, source):
     head=canonical.split('constraint forall',1)[0]
     tail=canonical[canonical.index('var int: objective'):]
@@ -79,8 +120,9 @@ def guard(canonical, source):
         raise ValueError('Copy all canonical declarations through x and the final objective and solve statements verbatim. Edit only the middle region.')
     if any(m.lastgroup in ('string','quoted') for m in _MZN_TOKENS.finditer(source)):
         raise ValueError('Use only linear model text. No strings, quoted identifiers or external files.')
-    if re.search(r'\b(include|output|predicate|function|annotation|file_path|trace|read_int|read_ints|read_string|read_float|read_bool|read_line|read_data|read_file|write_file|abort|assert|warm_start|seq_search|int_search|float_search)\b',visible):
-        raise ValueError('Use only declarative linear constraints. No files, output, search directives or user functions.')
+    issue=guard_violation(source)
+    if issue:
+        raise issue
     return visible != _visible_model(canonical)
 
 class ExportTimeout(TimeoutError):
@@ -267,11 +309,12 @@ def solve_trial(model, source, folder, budget):
         result.update(status='ERROR',infrastructure_error=True)
     return result
 
-def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False,manual=False,expected_input=None):
+def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False,manual=False,expected_input=None,
+             legacy=False):
     if group not in ('C','D','D0'):
         raise ValueError('Invalid group')
     cp=group=='C'
-    prompt=CP_PROMPT if cp else PROMPT
+    prompt=system_prompt(group,legacy)
     if manual or cp:
         # A separate caller may already have populated another group's results.
         # Keep references for the final check only, and never compare this trial to a sibling.
@@ -284,7 +327,7 @@ def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False,
     if expected_input and any(stats.get(k)!=v for k,v in expected_input.items()):
         raise ValueError('本次取材与已完成组不同。请恢复批次原有的索引和附件后重试，或新建批次。未请求模型。')
     count=stats['files']
-    protocol={**POLICY,'seconds':budget,'context':stats['context']}
+    protocol={**(LEGACY_POLICY if legacy else POLICY),'seconds':budget,'context':stats['context']}
     if manual or cp:
         protocol.update(cohort='manual',cohort_sha256=None,historical_routing='disabled')
     if cp:
@@ -307,6 +350,7 @@ def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False,
         gen=0.0
         changed=None
         reason=None
+        violation=None
         begin=clock()
         try:
             if group!='D0':
@@ -337,6 +381,10 @@ def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False,
         except OSError as exc:
             run.update(diagnostic=f'Local I/O or process failure ({type(exc).__name__}, errno={exc.errno})',
                        infrastructure_error=True,seconds=None if changed is None else max(0.,clock()-begin-gen))
+        except GuardViolation as exc:
+            violation=exc
+            reason=str(exc)
+            run.update(diagnostic=reason,guard_issue=exc.issue,highs_started=False)
         except (ValueError,OverflowError) as exc:
             run.update(diagnostic=str(exc)[:3000],seconds=None if changed is None else max(0.,clock()-begin-gen))
             reason=run['diagnostic']
@@ -362,7 +410,11 @@ def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False,
         save_json(folder/'trial.json',run)
         if not reason or n>=max_attempts:
             break
-        feedback=repair_hint(reason,group)
+        if violation:
+            feedback=violation.feedback()
+            protocol['guard_feedback']='keyword-v1'
+        else:
+            feedback=repair_hint(reason,group)
     final=attempts[-1]
     check_reference(final,case,model,budget,group)
     save_json(folder/'trial.json',final)
@@ -383,6 +435,7 @@ def work_once(cfg):
     if file_hash(source)!=case['source_sha256']:
         raise ValueError('MPS 文件与上轮指纹不同')
     extended=cfg['context']=='extended'
+    legacy=cfg.get('legacy_prompt',False)
     work=Path(cfg['folder'])
     evidence=get_evidence(case['instance'],Path(cfg['index']) if cfg.get('index') else None,
                          Path(cfg['models']) if cfg.get('models') else None,extended)
@@ -390,12 +443,12 @@ def work_once(cfg):
         target=work/'input'
         _,summary=prepare_input(source,case,target)
         task,stats=input_stats(target,summary,evidence,extended)
-        save_json(work/'preview.json',dict(task=task,sampling=stats,system=CP_PROMPT if group=='C' else PROMPT))
+        save_json(work/'preview.json',dict(task=task,sampling=stats,system=system_prompt(group,legacy)))
         return
     client=LLMClient(cfg['base_url'],cfg.get('key',''),cfg['model'],timeout=POLICY['llm_timeout'],
                      wire_api=cfg['wire'],json_mode=True,retries=POLICY['llm_retries'])
     return run_case(source,case,work,group,client,evidence,extended=extended,manual=extra is not None,
-                    expected_input=cfg.get('expected_input'))
+                    expected_input=cfg.get('expected_input'),legacy=legacy)
 
 if __name__=='__main__':
     cfg=json.load(sys.stdin)

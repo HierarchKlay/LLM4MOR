@@ -148,7 +148,14 @@ function routeCell(td,row,arm){
  if(arm===state.group&&state.active===row.instance){td.append(badge('运行中','dual'));return}
  if(!run){td.append(make('span',offline?'尚未运行':row.ready?'待运行':'未就绪','muted'));return}
  if(arm==='C'&&row.history?.C&&p.incumbent_status==null){td.append(badge('缺少截点'));return}
- if(!run.valid){td.append(badge('无效','fail'),make('small',label(run.status)));return}
+ if(!run.valid){
+  const issue=run.guard_issue;
+  if(issue){
+   td.append(badge('建模检查未通过','fail'),make('small',issue.keyword+' · 第 '+issue.line+' 行'));
+   td.title=run.reason;
+  }else td.append(badge('无效','fail'),make('small',label(run.status)));
+  return;
+ }
  if(p.proof)td.append(badge(label(p.proof),arm.toLowerCase()),' '+(p.proof_seconds==null?'':seconds(p.proof_seconds)+' s'));
  else{
   td.append(badge(p.objective==null?'未证毕':p.incumbent_status==='verified'?'有回验解':'有报告解'));
@@ -301,6 +308,17 @@ function rowsDetail(r,out){
  if(r.C?.reason||r.D?.reason||r.reason)out.append(make('p',[r.C?.reason&&'C · '+r.C.reason,r.D?.reason&&'D · '+r.D.reason,r.reason].filter(Boolean).join('\n'),'notice error'));
  out.append(make('p','截点之后的终态和总耗时只用于诊断。C 与 D 的解通过回验，也仍需核对未删去更好解的理由。','muted'));
 }
+function trialError(out,trial){
+ if(!trial.reason)return;
+ out.append(make('p',trial.reason,'notice error'));
+ const issue=trial.guard_issue;
+ if(!issue||!trial.model)return;
+ const line=issue.line,lines=trial.model.split(/\r\n?|\n/);
+ if(!Number.isInteger(line)||line<1||line>lines.length)return;
+ const start=Math.max(0,line-2);
+ const text=lines.slice(start,line+1).map((s,i)=>(start+i+1)+'  '+s).join('\n');
+ out.append(block('被拦截的候选模型片段 · '+issue.keyword,text,true));
+}
 function modelDetail(data,out,r){
  const fresh=r.extra&&!r.history?.C;
  const duo=make('div',null,'duo');
@@ -313,8 +331,8 @@ function modelDetail(data,out,r){
    col.append(make('p',label(claim.kind)+' · '+(c&&!fresh&&item.queries?.length?'各轮补查 '+item.queries.join(' / ')+' 次':'末次候选'),'sub'));
    if(claim.justification)col.append(make('p',claim.justification));
    if(claim.mapping)col.append(block('变量映射',claim.mapping));
+   trialError(col,item);
    if(item.model)col.append(block('完整 MiniZinc 模型',item.model));
-   if(item.reason)col.append(make('p',item.reason,'error'));
   }
   duo.append(col);
  }
@@ -326,7 +344,7 @@ function traceDetail(data,out){
   const stats=trial.interaction||{},usage=stats.usage||{};
   out.append(make('h3',g+' · 候选 '+(index+1)+' · '+label(trial.status)));
   out.append(make('p','调用 '+shown(stats.calls)+' 次 · HTTP 请求 '+shown(stats.http_attempts)+' 次 · 补查 '+shown(stats.lookups)+' 次 · 输入 / 输出 token '+shown(usage.input_tokens)+' / '+shown(usage.output_tokens),'muted'));
-  if(trial.reason)out.append(make('p',trial.reason,'notice error'));
+  trialError(out,trial);
   for(const [j,call] of (trial.calls||[]).entries()){
    const q=stats.queries?.[j],extra=q?' · 查'+label(q.kind)+' · 返回 '+shown(q.result_chars)+' 字符':'';
    if(call.input)out.append(block('第 '+(j+1)+' 次请求'+extra,call.input));
