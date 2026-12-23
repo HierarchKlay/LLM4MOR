@@ -13,6 +13,15 @@ from pathlib import Path
 import re
 
 
+class UnsupportedPrimitive(ValueError):
+    """The numbered FlatZinc relation cannot be passed through to the MPS writer."""
+    def __init__(self, name, number):
+        self.primitive = name
+        self.number = number
+        super().__init__(f"Unsupported non-linear or non-MIP FlatZinc primitive {name!r} "
+                         f"at constraint {number}.")
+
+
 def _num(v, *, integer=False):
     if type(v) is int or (not integer and type(v) is float and math.isfinite(v)):
         if abs(v) < 10**15:
@@ -61,7 +70,7 @@ def _domain(v):
     return pairs
 
 
-def _relation(c, arrays):
+def _relation(c, arrays, number):
     """Return a sense, RHS and a stream of (coefficient, variable or constant)."""
     name, args = c["id"], c["args"]
     if not isinstance(args, list):
@@ -98,8 +107,7 @@ def _relation(c, arrays):
         pos, neg = args
         pos, neg = _array(arrays, pos), _array(arrays, neg)
         return "G", 1 - len(neg), [(1, a) for a in pos] + [(-1, b) for b in neg]
-    raise ValueError(f"Unsupported non-linear or non-MIP FlatZinc primitive {name!r}. "
-                     "Use explicit linear equalities/inequalities and bounded auxiliary variables.")
+    raise UnsupportedPrimitive(name, number)
 
 
 def _boolean_rows(c, arrays):
@@ -214,13 +222,13 @@ def _emit(doc, model, tmp, ozn_path):
                     rhs -= coef * (int(x) if type(x) is bool else _num(x, integer=integral))
             add(kind, rhs, agg)
 
-        for constraint in constraints:
+        for number, constraint in enumerate(constraints, 1):
             op = constraint["id"]
             if op in ("array_bool_and", "array_bool_or", "bool_and", "bool_or"):
                 for kind, rhs, terms in _boolean_rows(constraint, arrays):
                     write_relation(kind, rhs, terms, True)
             else:
-                kind, rhs, terms = _relation(constraint, arrays)
+                kind, rhs, terms = _relation(constraint, arrays, number)
                 write_relation(kind, rhs, terms, not op.startswith("float_") and op != "int2float")
         # A finite union of integer intervals requires a selector per interval.
         # Do not replace the union by only its convex hull.
@@ -265,5 +273,6 @@ def _emit(doc, model, tmp, ozn_path):
                 out.write(f" LO B V{j} {lo}\n UP B V{j} {hi}\n".encode())
         out.write(b"ENDATA\n")
     return dict(projection=projection, ncols=len(bounds), nrows=rows, nnz=nnz,
+                n_flat_constraints=len(constraints),
                 n_integer=sum(v[0] for v in bounds), n_interval_selectors=len(bounds)-len(variables),
                 objective_offset=offset, objective_source="canonical_dzn_projection")

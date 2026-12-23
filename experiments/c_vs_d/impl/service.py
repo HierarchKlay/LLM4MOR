@@ -1,15 +1,15 @@
 """A localhost-only sidecar. It never modifies the old application or its runs."""
 import additions
+import saved_d
 import history_links as archive
 import argparse, fcntl, hashlib, json, os, secrets, re, subprocess, sys, tempfile, threading, time, urllib.parse
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from engine import (BY_NAME, CASES, HERE, POLICY, LEGACY_POLICY, REVISION, emit, file_hash,
-                    save_json, LEGACY_GUARD_REASON, guard_violation)
+from engine import (BY_NAME, CASES, HERE, POLICY, LEGACY_POLICY, GUARD_POLICY, REVISION,
+                    D_VALIDATION, emit, file_hash, save_json)
 from llm_client import api_key_for
 from paired import analyze, csv_text
 from mip_to_cp.connection import diagnose
-from mip_to_cp.generate import MODEL_LIMIT
 from mip_to_cp.prepare import instance_name,preferred_models
 
 PILOT = {c['tier']:c['instance'] for c in CASES if c.get('pilot')}
@@ -68,28 +68,6 @@ def context_of(data):
 def worker_env():
     return {k:v for k,v in os.environ.items() if not k.startswith(('OPENAI_','LLM_'))}
 
-def explain_legacy_rejections(root,name,record):
-    """Enrich only this submission's matching local D attempts, in memory."""
-    directory=record.get('directory')
-    if not isinstance(directory,str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*',directory):
-        return
-    for i,trial in enumerate(record.get('attempts',[]),1):
-        if (trial.get('failure_reason')!=LEGACY_GUARD_REASON or trial.get('attempt',i)!=i
-                or trial.get('valid') or trial.get('highs_started')):
-            continue
-        path=root/'D'/name/directory/'input'/'llm'/f'attempt-{i:03d}'/'candidate.mzn'
-        try:
-            if path.resolve()!=root.resolve()/path.relative_to(root) or not path.is_file():
-                continue
-            with path.open(encoding='utf-8') as f:
-                source=f.read(MODEL_LIMIT+1)
-        except (ValueError,OSError,RuntimeError):
-            continue
-        if len(source)<=MODEL_LIMIT:
-            violation=guard_violation(source)
-            if violation:
-                trial.update(failure_reason=str(violation),guard_issue=violation.issue)
-
 def group_view(r,own=None):
     pt=(r.get('performance',{}).get('checkpoints') or [{}])[-1]
     valid=r.get('valid',True) if own is not None else True
@@ -101,7 +79,8 @@ def group_view(r,own=None):
         checker=(r.get('official_checker') or {}).get('accepted'),
         reference=(r.get('reference_comparison') or {}).get('status'),attempt=r.get('attempt'),
         submission=own.get('submission',1) if own else None,reason=(r.get('failure_reason') or '')[:1400],
-        guard_issue=r.get('guard_issue'))
+        guard_issue=r.get('guard_issue'),helpers=r.get('helpers'),failure_stage=r.get('failure_stage'),
+        flat_primitive=r.get('flat_primitive'),compiled=r.get('compiled'))
 
 def clean_export(rec):
     # Remove paths, model text, raw API traffic, sensitive connection fields and diagnostics.
@@ -111,12 +90,14 @@ def clean_export(rec):
         'sampling','evidence_count_matches','preparation_seconds','candidate_generation_seconds','wall_seconds','api_error')}
     out['protocol']={k:v for k,v in rec.get('protocol',{}).items() if k in
         ('clock','seconds','workers','jobs','seed','rel_gap','abs_gap','context','compiler','prompt_sha256',
-         'guard_feedback','cohort')}
+         'guard_feedback','cohort','adapter','generation','d_validation')}
     keys=('cp_started solver_version backend_num_workers fzn_sha256 status solver_status verification version backend seconds solve_seconds input_seconds native_input_seconds '
         'adapter_seconds read_model_seconds flatten_seconds export_seconds generation_seconds verification_seconds '
         'objective bound original_objective original_bound proof_seconds first_solution_seconds attempt model_changed kind '
         'compiled model_sha256 mps_sha256 performance solver_stats progress_complete gap_limited applied_options '
-        'valid bound_scope watchdog infrastructure_error api_error highs_started interaction').split()
+        'helpers failure_stage flat_constraint rechecked valid bound_scope watchdog infrastructure_error api_error highs_started interaction').split()
+    if rec.get('recheck'):
+        out['recheck']={k:rec['recheck'][k] for k in ('submission','attempt','candidate_sha256')}
     out['submission']=rec.get('submission',1)
     out['attempts']=[]
     for r in rec['attempts']:
@@ -157,7 +138,7 @@ class Desk:
         self.path=root/'campaign.json'
         self.profile=read_json(self.path) if self.path.exists() else {}
         self.policy=self.profile.get('policy') if self.profile else POLICY
-        if self.policy not in (POLICY,LEGACY_POLICY):
+        if self.policy not in (POLICY,LEGACY_POLICY,GUARD_POLICY):
             raise ValueError('实验版本与目录不一致，请用 --tag 建立新批次。')
         self.model=self.profile.get('model',self.model)
         self.wire=self.profile.get('wire',self.wire)
@@ -224,7 +205,7 @@ class Desk:
                 or record.get('protocol',{}).get('context',self.profile.get('context'))!=self.profile.get('context')):
             raise ValueError('旧记录和当前批次不匹配，请使用新批次名')
         if group=='D':
-            explain_legacy_rejections(self.root,name,record)
+            saved_d.explain_legacy_rejections(self.root,name,record)
         self.results[group,name]=record
 
     def choices(self):
@@ -455,6 +436,8 @@ class Desk:
                         item=group_view(rec['attempts'][-1],rec)
                         item['sampling']=rec.get('sampling')
                         if group=='D':
+                            item.update(d_validation=rec.get('protocol',{}).get('d_validation','source_v2'),
+                                        rechecked=bool(rec.get('recheck')),can_recheck=saved_d.eligible(rec))
                             item['alignment']=match_input(rec.get('sampling'),self.reference_input(name))
                         item['lookups']=sum((a.get('interaction') or {}).get('lookups',0) for a in rec['attempts'])
                         row[group]=item
@@ -486,6 +469,7 @@ class Desk:
                             r[group]['alignment']=match_input(rec.get('sampling'),self.reference_input(name))
                 rows.append(r)
             return dict(format='llm4mor-cd-v2',planned=len(rows),protocol=self.policy,revision=REVISION,
+                next_d_protocol=dict(POLICY,d_validation=D_VALIDATION),
                 context=self.profile.get('context'),model=self.profile.get('model'),wire=self.profile.get('wire'),
                 cases=rows,paired=self.pairs())
 
@@ -502,7 +486,7 @@ class Desk:
                 stats=sibling.get('sampling') or {}
                 expected={k:stats[k] for k in ('first_task_sha256','sha256') if k in stats}
         return dict(group=group,instance=name,source=str(self.sources[name]),folder=str(dest),context=context,
-                    expected_input=expected,legacy_prompt=self.policy==LEGACY_POLICY,
+                    expected_input=expected,
                     extra_case=case if case.get('extra') else None,
                     index=str(self.index) if indexed and self.index else None,
                     models=str(self.models) if indexed and self.models else None)
@@ -576,7 +560,8 @@ class Desk:
         if not rec.get('attempts'):
             return trials
         base=(self.root/group/name).resolve()
-        root=(base/rec['directory']).resolve()
+        original=rec.get('recheck') or rec
+        root=(base/original['directory']).resolve()
         if root.parent!=base or not root.is_relative_to(self.root.resolve()):
             raise ValueError('无效的记录路径')
         for i,trial in enumerate(rec['attempts'],1):
@@ -598,8 +583,27 @@ class Desk:
             trials.append(dict(status=trial.get('status'),kind=trial.get('kind'),model=excerpt(model),
                 mapping=trial.get('mapping'),justification=trial.get('justification'),
                 reason=trial.get('failure_reason'),guard_issue=trial.get('guard_issue'),
+                helpers=trial.get('helpers'),rechecked=trial.get('rechecked'),failure_stage=trial.get('failure_stage'),
                 interaction=trial.get('interaction'),calls=calls))
         return trials
+
+    def recheck(self,data):
+        with self.lock:
+            self.available()
+            name=data.get('instance')
+            if not isinstance(name,str) or name not in self.sources:
+                raise ValueError('该算例的 MPS 未就绪')
+            rec=self.results.get(('D',name),{})
+            if rec.get('submission',1)!=data.get('submission'):
+                raise ValueError('提交已变化，请刷新后再试')
+            frozen=saved_d.load_candidate(self.root,self.cases[name],rec,self.profile)
+            self.running=True
+            self.group='D'
+            self.stop.clear()
+            self.stage='D · 本地复检 '+name
+            self.notice=''
+            threading.Thread(target=self.loop,args=('D',[('D',name)],dict(recheck=frozen)),daemon=False).start()
+            return '已提交本例的 D 本地复检，不调用 API。'
 
     def start(self,data):
         with self.lock:
@@ -631,7 +635,8 @@ class Desk:
             if self.profile and self.profile!=profile:
                 if self.profile.get('context')!=context or any(v.get('valid') for v in self.results.values()):
                     raise ValueError('已有批次设置。更换取材方式、模型、协议或地址请用 --tag 建新批次。')
-            save_json(self.path,profile)
+            if self.profile!=profile:
+                save_json(self.path,profile)
             self.profile=profile
             self.base,self.model,self.wire=con['base_url'],con['model'],con['wire']
             self.running=True
@@ -673,6 +678,9 @@ class Desk:
                     result=read_json(dest/'error.json')
                 else:
                     result={'reason':f'工作进程退出 {status}，请查看 error.log'}
+                if 'recheck' in con and not result.get('recheck'):
+                    self.notice='复检中断，原记录保持不变。'+result.get('reason','请核对原始输入。')
+                    break
                 result.update(directory=dest.name,submission=self.results.get((g,n),{}).get('submission',0)+1)
                 save_json(base/'current.json',result)
                 with self.lock:
@@ -766,6 +774,8 @@ def serve(desk,port):
                 if self.path=='/detail': return self.reply(desk.detail(data))
                 if self.path=='/start':
                     msg=desk.start(data)
+                elif self.path=='/recheck':
+                    msg=desk.recheck(data)
                 elif self.path=='/stop':
                     desk.stop.set()
                     msg='当前任务返回后停止'

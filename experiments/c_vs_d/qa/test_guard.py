@@ -49,7 +49,7 @@ def archive(root, case, policy, canonical, attempts):
 
 def exercise(work, service):
     root = work / 'mip-rewrite-runs/cd-v2'
-    policy = dict(service.POLICY, prompt_sha256=V2_SHA)
+    policy = dict(service.POLICY, adapter='C-D-2.0', prompt_sha256=V2_SHA)
     write(root / 'campaign.json', dict(model='mock-model', wire='chat', policy=policy,
                                       context='matched', service_fingerprint='0' * 64))
     canonical = (work / 'canonical/model.mzn').read_text()
@@ -104,9 +104,10 @@ def exercise(work, service):
         exported = desk.summary()
         assert exported['protocol']['prompt_sha256'] == V2_SHA
         assert MARKER not in json.dumps(exported)
-        # A resumed campaign must keep its original first prompt. A fresh one uses the new text.
+        # Keep archived IDs. Previews always describe the next request, even in resumed campaigns.
         preview = desk.preview(dict(instance=names[0]))['system']
-        assert hashlib.sha256(preview.encode()).hexdigest() == V2_SHA
+        assert hashlib.sha256(preview.encode()).hexdigest() == exported['next_d_protocol']['prompt_sha256'] != V2_SHA
+        assert 'local MiniZinc predicate and function' in preview
         fresh = root.parent / 'fresh'
         fresh.mkdir()
         new = service.Desk(fresh, work / 'data/miplib2017').preview(dict(instance=names[0]))['system']

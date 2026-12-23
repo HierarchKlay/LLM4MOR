@@ -172,6 +172,11 @@ def _row(case, results, ready, cutoff):
                C=c, D=d, stratum=_stratum(c, d),
                D_over_C=None, **{k + '_winner': None for k in METRICS})
 
+    d_record = records['D'] or {}
+    d_protocol = d_record.get('protocol') or {}
+    row['D_validation'] = d_protocol.get('d_validation','source_v2') if d_run else ''
+    row['D_rechecked'] = bool(d_record.get('recheck')) if d_run else ''
+    row['D_failure_stage'] = d_run.get('failure_stage','')
     for arm in ('A','C'):
         source = history.get(arm) or {}
         row[arm+'_source'] = ('linked' if source else 'fixed' if not extra else
@@ -313,8 +318,9 @@ def csv_text(report):
     buf = StringIO(newline='')
     writer = csv.writer(buf)
     keys = ['cohort', 'A_source', 'A_original', 'A_batch', 'C_source', 'C_original', 'C_batch', 'tier', 'sense', 'code', 'reason', 'stratum', 'D_over_C'] + [m + '_winner' for m in METRICS]
-    writer.writerow(['instance', 'seconds'] + keys + [g + '_' + k for g in 'CD' for k in FIELDS])
+    versions = ['D_validation', 'D_rechecked', 'D_failure_stage']
+    writer.writerow(['instance', 'seconds'] + keys + [g + '_' + k for g in 'CD' for k in FIELDS] + versions)
     for cutoff, block in report.items():
         for name, row in block['rows'].items():
-            writer.writerow([name, cutoff] + [row[k] for k in keys] + [row[g][k] for g in 'CD' for k in FIELDS])
+            writer.writerow([name, cutoff] + [row[k] for k in keys] + [row[g][k] for g in 'CD' for k in FIELDS] + [row[k] for k in versions])
     return '\ufeff' + buf.getvalue()

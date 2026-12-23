@@ -15,7 +15,8 @@ from mip_to_cp.mps import read_mps
 from mip_to_cp.reference import compare_reference
 from mip_to_cp.performance import annotate_performance, _admissible
 from mip_to_cp.cp_adapter import CP_PROMPT, CP_HINT, cp_guard, solve_cp_trial
-from dlinear import build
+from dlinear import build, UnsupportedPrimitive
+from helper_names import check_helpers
 
 HERE = Path(__file__).resolve().parent
 CASES = json.loads((HERE/'cases.json').read_text())
@@ -32,19 +33,21 @@ for case in CASES:
                 or not _admissible(old)):
             raise ValueError('历史结果不符合配对协议，请核对清单')
 PROMPT = (HERE/'mip_prompt.txt').read_text()
-LEGACY_PROMPT = (HERE/'mip_prompt_v2.txt').read_text()
-REVISION = 'C-D-2.0'
+REVISION = 'C-D-2.1'
 POLICY = dict(primary_pair='C_D', cohort_sha256=file_hash(HERE/'cases.json'), seconds=300, workers=1, jobs=1, seed=0, rel_gap=0, abs_gap=0,
               clock='engine_input_wall', log_level='detail', llm_timeout=180, llm_retries=3,
               max_repairs=1, matrix_context='summary', max_queries_per_attempt=4,
               prompt_sha256=file_hash(HERE/'mip_prompt.txt'), historical_routing='fixed',
               historical_feedback=False, adapter=REVISION, compiler='MiniZinc -O0 / linear FlatZinc JSON')
-LEGACY_POLICY = dict(POLICY,prompt_sha256=file_hash(HERE/'mip_prompt_v2.txt'))
+# These exact campaign profiles are readable. All new D requests, including
+# retries in an earlier campaign, use the prompt and adapter in this release.
+LEGACY_POLICY = dict(POLICY,adapter='C-D-2.0',prompt_sha256=file_hash(HERE/'mip_prompt_v2.txt'))
+GUARD_POLICY = dict(POLICY,adapter='C-D-2.0',
+                    prompt_sha256='09425fe57da99547bae1e893fd207c3e3ae5c929484e5925bf93082d0f8584d8')
+D_VALIDATION='flat_zinc_v1'
 
-def system_prompt(group,legacy):
-    if group=='C':
-        return CP_PROMPT
-    return LEGACY_PROMPT if legacy else PROMPT
+def system_prompt(group):
+    return CP_PROMPT if group=='C' else PROMPT
 
 def emit(s):
     print(s, flush=True)
@@ -80,7 +83,7 @@ def prepare_input(source,case,target):
     return model,summary
 
 LEGACY_GUARD_REASON='Use only declarative linear constraints. No files, output, search directives or user functions.'
-_BLOCKED=frozenset(('include output predicate function annotation file_path trace read_int read_ints '
+_BLOCKED=frozenset(('include output annotation file_path trace read_int read_ints '
     'read_string read_float read_bool read_line read_data read_file write_file abort assert '
     'warm_start seq_search int_search float_search').split())
 
@@ -88,7 +91,10 @@ class GuardViolation(ValueError):
     """Only the matched reserved word and its coordinates may enter feedback."""
     def __init__(self,word,line,column):
         self.issue=dict(keyword=word,line=line,column=column)
-        if word in ('predicate','function','assert'):
+        if word in ('predicate','function'):
+            super().__init__(f'旧版在候选第 {line} 行第 {column} 列拦截了 {word}，当时未启动 HiGHS。新版允许该声明，仍须展平并验证能否完整转换为线性 MIP。')
+            return
+        if word=='assert':
             tip='用固定参数的布尔表达式内联检查结构，条件不满足时保留原约束。'
         elif word in ('annotation','warm_start','seq_search','int_search','float_search'):
             tip='去掉搜索指令和注解，保留原始 solve 语句。'
@@ -100,19 +106,20 @@ class GuardViolation(ValueError):
         word=self.issue['keyword']
         where='model.mzn:{line}.{column}'.format(**self.issue)
         return (f'D guard: {word} is forbidden at {where}. '
-                'Inline all checks on fixed parameters with bool expressions or forall. '
-                'Retain the original rows if the check is false. Do not define a predicate or function, '
-                'use assert, trace, output, includes, file access, annotations or search directives. '
+                'Local predicate and function definitions with bodies are allowed. '
+                'Retain the original rows if a structural check fails. Do not use assert, trace, '
+                'output, includes, file access, annotations or search directives. '
                 'Keep the canonical declarations through x, objective and solve. Return the complete linear model.')
 
-def guard_violation(source):
+def guard_violation(source,*,historical=False):
+    blocked=_BLOCKED | {'predicate','function'} if historical else _BLOCKED
     for m in _MZN_TOKENS.finditer(source):
-        if m.lastgroup=='name' and m[0] in _BLOCKED:
+        if m.lastgroup=='name' and m[0] in blocked:
             return GuardViolation(m[0],source.count('\n',0,m.start())+1,
                                   m.start()-source.rfind('\n',0,m.start()))
     return None
 
-def guard(canonical, source):
+def guard(canonical, source, *, helpers=None):
     head=canonical.split('constraint forall',1)[0]
     tail=canonical[canonical.index('var int: objective'):]
     visible=_visible_model(source)
@@ -123,6 +130,11 @@ def guard(canonical, source):
     issue=guard_violation(source)
     if issue:
         raise issue
+    if visible.count(': :')!=_visible_model(canonical).count(': :'):
+        raise ValueError('Use only the original annotations. Leave the x projection and solve item unchanged.')
+    found=check_helpers(source)
+    if helpers is not None:
+        helpers.extend(found)
     return visible != _visible_model(canonical)
 
 class ExportTimeout(TimeoutError):
@@ -156,6 +168,9 @@ def export_deadline(deadline):
 
 def repair_hint(reason, group='D'):
     """Send fixed hints and model coordinates only. Native logs stay local."""
+    if group=='D' and reason.startswith('D helper:'):
+        return ('Use fresh names for all local predicates and functions. Supply a full body after =. '
+                'Do not redefine any MiniZinc or FlatZinc built-in.')
     if reason.startswith('MiniZinc compilation failed'):
         where=re.search(r'\bmodel\.mzn:(\d{1,6})(?:\.(\d{1,6}))?',reason)
         position=' near model.mzn:'+where[1]+('.'+where[2] if where[2] else '') if where else ''
@@ -188,6 +203,16 @@ def repair_hint(reason, group='D'):
     if group=='C':
         return 'The candidate failed validation. Recheck the CP model, x projection and response format.'
     return 'The candidate failed validation. Recheck the full linear model, projection and response format.'
+
+def flat_feedback(run):
+    # Never include arbitrary user-defined names, paths or compiler output.
+    op=run.get('flat_primitive')
+    if op in ('int_times','float_times'):
+        return (f'FlatZinc {op} multiplies two decision variables. Use an exact linear formulation '
+                'with justified bounds, or restore the original rows. Products by constants are allowed.')
+    return ('The flattened model cannot be fully exported to linear MIP. Keep the original x projection. '
+            'Replace unsupported relations with equivalent linear constraints using safe coefficients. '
+            'Predicates and functions are allowed when their expansions are MIP representable.')
 
 def check_reference(run, case, model, budget, group='D'):
     # Post-run only, never use A/C to retry or pick a candidate.
@@ -227,7 +252,7 @@ def solve_trial(model, source, folder, budget):
     def worker_failure(reason):
         result.update(status='ERROR',seconds=clock()-start,diagnostic=reason,infrastructure_error=True)
         return result
-    emit('线性模型展平与 MPS 导出')
+    emit('MiniZinc 展平')
     log=folder/'compile.log'
     fzn=folder/'flat.fzn.json'
     try:
@@ -241,12 +266,17 @@ def solve_trial(model, source, folder, budget):
             if proc.returncode<0:
                 return worker_failure(f'MiniZinc terminated by signal {-proc.returncode}. See compile.log')
             msg=log.read_text(errors='replace')[-2600:].replace(str(folder),'[case]').replace(str(HERE),'[tool]')
-            raise ValueError(f'MiniZinc compilation failed ({proc.returncode}) {msg}')
+            result.update(status='ERROR',seconds=clock()-start,failure_stage='minizinc',
+                          diagnostic=f'MiniZinc compilation failed ({proc.returncode}) {msg}')
+            return result
+        emit('检查 FlatZinc 能否完整转换为线性 MIP 并导出 MPS')
         begin=clock()
         try:
             with export_deadline(start+budget):
                 with fzn.open() as f:
                     doc=json.load(f)
+                if not isinstance(doc,dict) or not isinstance(doc.get('solve',{}),dict):
+                    raise ValueError('Invalid FlatZinc JSON document')
                 if doc.get('solve',{}).get('method')=='satisfy' and 'model inconsistency detected' in log.read_text(errors='replace').lower():
                     result.update(status='COMPILE_INFEASIBLE',seconds=clock()-start,
                         diagnostic='展平阶段检出矛盾，未调用 HiGHS。请复核改写的保真性。')
@@ -259,6 +289,15 @@ def solve_trial(model, source, folder, budget):
         except ExportTimeout:
             result['export_seconds']=clock()-begin
             return exhausted('FlatZinc decoding or MPS export exceeded the remaining time budget')
+        except (ValueError,OverflowError) as exc:
+            if isinstance(exc,UnsupportedPrimitive):
+                result.update(flat_primitive=exc.primitive,flat_constraint=exc.number)
+                detail=f'第 {exc.number} 条约束含不支持的原语 {exc.primitive}。'
+            else:
+                detail=str(exc)[:1200]+'。'
+            result.update(status='ERROR',failure_stage='flat_zinc',export_seconds=clock()-begin,
+                          seconds=clock()-start,diagnostic='FlatZinc 无法完整转换为线性 MIP。'+detail+'未启动 HiGHS。')
+            return result
     finally:
         fzn.unlink(missing_ok=True)
         (folder/'flat.ozn').unlink(missing_ok=True)
@@ -310,11 +349,13 @@ def solve_trial(model, source, folder, budget):
     return result
 
 def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False,manual=False,expected_input=None,
-             legacy=False):
+             recheck=None):
     if group not in ('C','D','D0'):
         raise ValueError('Invalid group')
     cp=group=='C'
-    prompt=system_prompt(group,legacy)
+    prompt=system_prompt(group)
+    if recheck and (group!='D' or client is not None):
+        raise ValueError('只能在无 API 的 D 任务中复检')
     if manual or cp:
         # A separate caller may already have populated another group's results.
         # Keep references for the final check only, and never compare this trial to a sibling.
@@ -323,15 +364,25 @@ def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False,
     target=work/'input'
     model,summary=prepare_input(source,case,target)
     original=(target/'model.mzn').read_text()
-    _,stats=input_stats(target,summary,evidence,extended)
+    if recheck:
+        stats=recheck['sampling']
+        if (stats['main_sha256']!=file_hash(target/'model.mzn')
+                or stats['context']!=('extended' if extended else 'matched')):
+            raise ValueError('复检的规范模型或取材方式与原提交不一致')
+    else:
+        _,stats=input_stats(target,summary,evidence,extended)
     if expected_input and any(stats.get(k)!=v for k,v in expected_input.items()):
         raise ValueError('本次取材与已完成组不同。请恢复批次原有的索引和附件后重试，或新建批次。未请求模型。')
     count=stats['files']
-    protocol={**(LEGACY_POLICY if legacy else POLICY),'seconds':budget,'context':stats['context']}
+    protocol={**POLICY,'seconds':budget,'context':stats['context']}
+    if group=='D':
+        protocol.update(d_validation=D_VALIDATION)
+    if recheck:
+        protocol.update(prompt_sha256=recheck['prompt_sha256'],generation='saved_candidate')
     if manual or cp:
         protocol.update(cohort='manual',cohort_sha256=None,historical_routing='disabled')
     if cp:
-        protocol.update(prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+        protocol.update(adapter='C-D-2.0',prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                         compiler='MiniZinc / OR-Tools CP-SAT 9.15',cp_search='free',
                         guidance='public-r2 K01-K12')
     own=dict(instance=case['instance'],group=group,protocol=protocol,
@@ -339,10 +390,13 @@ def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False,
         preparation_seconds=clock()-t0,attempts=[],evidence_count=count,
         history_evidence_count=case.get('evidence_count'),evidence_count_matches=count==case.get('evidence_count'),
         llm_model=getattr(client,'model',None),wire=getattr(client,'wire_api',None))
+    if recheck:
+        own.update(llm_model=recheck['model'],wire=recheck['wire'],recheck=recheck['origin'],
+                   attempts=recheck['prior_attempts'])
     attempts=own['attempts']
     feedback=None
-    max_attempts=1+(POLICY['max_repairs'] if group!='D0' else 0)
-    for n in range(1,max_attempts+1):
+    max_attempts=len(attempts)+1 if recheck else 1+(POLICY['max_repairs'] if group!='D0' else 0)
+    for n in range(len(attempts)+1,max_attempts+1):
         folder=work/f'trial-{n}'
         folder.mkdir()
         meta={}
@@ -353,7 +407,12 @@ def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False,
         violation=None
         begin=clock()
         try:
-            if group!='D0':
+            if recheck:
+                emit(f'复检第 {n} 轮原始候选，不调用 LLM')
+                meta=recheck['claim']
+                gen=recheck['generation_seconds']
+                (target/'model.mzn').write_text(recheck['text'],encoding='utf-8')
+            elif group!='D0':
                 if client is None:
                     raise RuntimeError('模型未配置')
                 emit(f'第 {n} 轮 '+('CP ' if cp else 'MIP ')+('重构' if n==1 else '修复'))
@@ -365,7 +424,11 @@ def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False,
             else:
                 meta=dict(kind='identity',mapping='Original x',justification='Compiler control')
             text=(target/'model.mzn').read_text()
-            changed=(cp_guard if cp else guard)(original,text)
+            if cp:
+                changed=cp_guard(original,text)
+            else:
+                meta['helpers']=[]
+                changed=guard(original,text,helpers=meta['helpers'])
             (folder/'model.mzn').write_text(text)
             os.link(target/'instance.dzn',folder/'instance.dzn')
             if cp:
@@ -384,11 +447,15 @@ def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False,
         except GuardViolation as exc:
             violation=exc
             reason=str(exc)
-            run.update(diagnostic=reason,guard_issue=exc.issue,highs_started=False)
+            run.update(diagnostic=reason,guard_issue=exc.issue,highs_started=False,failure_stage='source')
         except (ValueError,OverflowError) as exc:
-            run.update(diagnostic=str(exc)[:3000],seconds=None if changed is None else max(0.,clock()-begin-gen))
+            run.update(diagnostic=str(exc)[:3000],seconds=None if changed is None else max(0.,clock()-begin-(0 if recheck else gen)))
+            if not cp and changed is None and 'helpers' in meta:
+                run.update(failure_stage='source',highs_started=False)
             reason=run['diagnostic']
         run.update(meta,attempt=n,generation_seconds=gen,model_changed=changed)
+        if recheck:
+            run.update(interaction=recheck['interaction'],rechecked=True)
         if 'applied_options' in run:
             run['applied_options'].pop('log_file',None)
         api_log = target / 'llm' / f'attempt-{n:03d}' / 'calls.json'
@@ -412,7 +479,10 @@ def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False,
             break
         if violation:
             feedback=violation.feedback()
-            protocol['guard_feedback']='keyword-v1'
+            protocol['guard_feedback']='keyword-v2'
+        elif run.get('failure_stage')=='flat_zinc':
+            feedback=flat_feedback(run)
+            protocol['guard_feedback']='flat-zinc-v1'
         else:
             feedback=repair_hint(reason,group)
     final=attempts[-1]
@@ -435,20 +505,22 @@ def work_once(cfg):
     if file_hash(source)!=case['source_sha256']:
         raise ValueError('MPS 文件与上轮指纹不同')
     extended=cfg['context']=='extended'
-    legacy=cfg.get('legacy_prompt',False)
     work=Path(cfg['folder'])
+    if cfg.get('recheck'):
+        return run_case(source,case,work,group,None,{},extended=extended,manual=extra is not None,
+                        expected_input=cfg.get('expected_input'),recheck=cfg['recheck'])
     evidence=get_evidence(case['instance'],Path(cfg['index']) if cfg.get('index') else None,
                          Path(cfg['models']) if cfg.get('models') else None,extended)
     if cfg.get('preview'):
         target=work/'input'
         _,summary=prepare_input(source,case,target)
         task,stats=input_stats(target,summary,evidence,extended)
-        save_json(work/'preview.json',dict(task=task,sampling=stats,system=system_prompt(group,legacy)))
+        save_json(work/'preview.json',dict(task=task,sampling=stats,system=system_prompt(group)))
         return
     client=LLMClient(cfg['base_url'],cfg.get('key',''),cfg['model'],timeout=POLICY['llm_timeout'],
                      wire_api=cfg['wire'],json_mode=True,retries=POLICY['llm_retries'])
     return run_case(source,case,work,group,client,evidence,extended=extended,manual=extra is not None,
-                    expected_input=cfg.get('expected_input'),legacy=legacy)
+                    expected_input=cfg.get('expected_input'))
 
 if __name__=='__main__':
     cfg=json.load(sys.stdin)

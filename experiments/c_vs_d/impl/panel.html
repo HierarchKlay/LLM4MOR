@@ -57,6 +57,7 @@
     <label>运行范围<select id="mode"><option value="pilot">四档试跑</option><option value="selected">仅勾选的待运行项</option><option value="all">全部待运行项</option><option value="failed">只重试失败项</option></select></label>
    </div>
    <p class="muted" id="contextHelp"></p>
+   <p class="muted" id="dRules">D 可定义 predicate 和 function。所有 FlatZinc 约束转为线性 MIP 后才启动 HiGHS。</p>
    <div class="flex actions"><button class="primary" id="start" disabled>开始试跑</button><button type="button" id="stop" disabled>当前任务后停止</button></div>
    <p id="modeHelp" class="muted"></p>
    <p id="note" class="notice" hidden role="status"></p>
@@ -82,6 +83,7 @@
     <p>C 使用 CP-SAT，D 使用 HiGHS。固定样本沿用历史 C。追加算例可分别生成 C 和 D，也可在表格中关联历史结果。A 仅作参照。关联的 C 会跳过生成和求解，仅在可比截点与 D 配对。两批样本的选取方式不同，建议分别报告。</p>
     <p>两组按相同墙钟截点读取证明，计入各自展平、导出或读入及求解。生成与回验另列。证毕包括证明最优或不可行。只有共同证毕且时间可用才计算 D / C 时间比。回验通过只说明候选解满足原模型，仍需检查投影及保最优证明。</p>
     <p id="inputInfo"></p>
+    <p id="versionInfo"></p>
    </div>
    <div><h3>保留范围与证毕情况</h3><div id="strata" class="scroll"></div><p>按任一方未改写、信息缺失、任一方仅保最优、双方保可行集的顺序归类。保留范围取自模型声明。</p></div>
    <div><h3>均未证毕的算例</h3><div id="open" class="scroll"></div>
@@ -98,6 +100,7 @@
      <option value="">全部状态</option><option value="pending">待运行</option><option value="not_ready">输入未就绪</option>
      <option value="both">双方证毕</option><option value="C_only">仅 C 证毕</option><option value="D_only">仅 D 证毕</option><option value="neither">均未证毕</option>
      <option value="failed">失败或无效</option><option value="conflict">结论冲突</option><option value="unchanged">存在未改写</option><option value="optimality_only">仅保最优层</option><option value="mismatch">输入差异</option>
+     <option value="recheck">旧版拦截 · 可复检 D</option><option value="flat_zinc">D · 无法转为 MIP</option>
     </select>
    </div>
   </div>

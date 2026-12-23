@@ -28,7 +28,7 @@ class GuardTest(unittest.TestCase):
 
     def test_prohibited_words_and_positions(self):
         prefix='% annotation and predicate\n/* output\n   trace */\nbool: my_predicate = true;\n    '
-        for word in ('predicate','function','assert','abort','annotation','seq_search','float_search',
+        for word in ('assert','abort','annotation','seq_search','float_search',
                      'trace','output','read_int','read_ints','read_string','read_float','read_bool',
                      'read_line','read_data','read_file','write_file','file_path','warm_start','int_search'):
             with self.subTest(word=word):
@@ -55,36 +55,36 @@ class GuardTest(unittest.TestCase):
 
     def test_prompt_and_targeted_repair(self):
         self.assertNotIn('via parameter predicates',engine.PROMPT)
-        self.assertIn('Never define a predicate or function',engine.PROMPT)
+        self.assertIn('define and call local MiniZinc predicate and function',engine.PROMPT)
         self.assertEqual(engine.LEGACY_POLICY['prompt_sha256'],
                          '5a690c8a3c76b068940ed19909fc5688e46060f8abf5132555784a3aa1231839')
-        for legacy,policy in [(False,engine.POLICY),(True,engine.LEGACY_POLICY)]:
-            with self.subTest(legacy=legacy):
-                self.assertEqual(engine.system_prompt('C',legacy),engine.CP_PROMPT)
-                messages=[]
-                def reply(_,msg,temperature):
-                    messages.append(msg)
-                    snippet=('predicate private_name(int: a) = a > 0;' if len(messages)==1
-                             else 'output [show(x)];')
-                    return json.dumps(validate_candidate(dict(kind='feasible_set',justification='fixture',
-                              mapping='identity',model=self.inject(snippet))))
-                client=type('Mock',(),dict(chat=reply))()
-                with contextlib.redirect_stdout(io.StringIO()),patch('engine.solve_trial') as solve:
-                    record=engine.run_case(self.source,self.case,self.root/str(legacy),'D',client,{},legacy=legacy)
-                solve.assert_not_called()
-                self.assertEqual(len(messages),2)
-                self.assertEqual(len(record['attempts']),2)
-                for msg in messages:
-                    self.assertEqual(hashlib.sha256(msg[0]['content'].encode()).hexdigest(),policy['prompt_sha256'])
-                self.assertEqual(record['protocol']['prompt_sha256'],policy['prompt_sha256'])
-                self.assertEqual(clean_export(record)['protocol']['guard_feedback'],'keyword-v1')
-                hint=json.loads(messages[1][1]['content'])['repair']['diagnostic']
-                self.assertIn('predicate',hint)
-                self.assertIn('model.mzn:',hint)
-                self.assertNotIn('private_name',hint)
-                self.assertFalse(record['valid'])
-                for run,word in zip(record['attempts'],('predicate','output')):
-                    self.assertEqual(run['guard_issue']['keyword'],word)
-                    self.assertIn(word,run['failure_reason'])
-                    self.assertFalse(run['highs_started'])
-                    self.assertIsNone(run['solve_seconds'])
+        policy=engine.POLICY
+        self.assertEqual(engine.system_prompt('C'),engine.CP_PROMPT)
+        messages=[]
+        def reply(_,msg,temperature):
+            messages.append(msg)
+            snippet=('predicate private_name(int: a) = a > 0;\nconstraint assert(true);' if len(messages)==1
+                     else 'output [show(x)];')
+            return json.dumps(validate_candidate(dict(kind='feasible_set',justification='fixture',
+                      mapping='identity',model=self.inject(snippet))))
+        client=type('Mock',(),dict(chat=reply))()
+        with contextlib.redirect_stdout(io.StringIO()),patch('engine.solve_trial') as solve:
+            record=engine.run_case(self.source,self.case,self.root/'run','D',client,{})
+        solve.assert_not_called()
+        self.assertEqual(len(messages),2)
+        self.assertEqual(len(record['attempts']),2)
+        for msg in messages:
+            self.assertEqual(hashlib.sha256(msg[0]['content'].encode()).hexdigest(),policy['prompt_sha256'])
+        self.assertEqual(record['protocol']['prompt_sha256'],policy['prompt_sha256'])
+        self.assertEqual(clean_export(record)['protocol']['guard_feedback'],'keyword-v2')
+        hint=json.loads(messages[1][1]['content'])['repair']['diagnostic']
+        self.assertIn('assert is forbidden',hint)
+        self.assertNotIn('Do not define',hint)
+        self.assertIn('model.mzn:',hint)
+        self.assertNotIn('private_name',hint)
+        self.assertFalse(record['valid'])
+        for run,word in zip(record['attempts'],('assert','output')):
+            self.assertEqual(run['guard_issue']['keyword'],word)
+            self.assertIn(word,run['failure_reason'])
+            self.assertFalse(run['highs_started'])
+            self.assertIsNone(run['solve_seconds'])
