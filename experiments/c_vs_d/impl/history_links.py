@@ -192,11 +192,16 @@ def _protocol(row, raw, kind, doc):
     return dict(context=context,seconds=300,clock='engine_input_wall',workers=1,seed=0,rel_gap=0,abs_gap=0)
 
 
+def frozen_sampling(review):
+    """The legacy review's sha256 describes the C output model, never its inputs."""
+    review = _obj(review)
+    return {k: review[k] for k in ('main_sha256', 'summary_sha256', 'files') if k in review}
+
+
 def _sampling(row, review):
-    # review.sha256 identifies generated code, not sampled attachments.
-    src = _obj(_obj(row.get('C')).get('sampling')) or _obj(review)
+    src = _obj(_obj(row.get('C')).get('sampling')) or frozen_sampling(review)
     stats = {k:src[k] for k in ('main_sha256','summary_sha256','first_task_sha256','sha256')
-             if (not review or k!='sha256') and isinstance(src.get(k),str) and HASH.fullmatch(src[k])}
+             if isinstance(src.get(k),str) and HASH.fullmatch(src[k])}
     if type(src.get('files')) is int and src['files']>=0:
         stats['files']=src['files']
     elif isinstance(row.get('evidence'),list):

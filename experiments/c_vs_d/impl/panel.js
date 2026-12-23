@@ -173,7 +173,10 @@ function drawRows(){
   for(const arm of ['C','D'])routeCell(tr.insertCell(),r,arm);
   const verdict=tr.insertCell();
   verdict.append(badge(label(p.code),({conflict:'fail',failed:'fail',C_only:'c',D_only:'d',both:'dual'})[p.code]));
-  if(mismatch(r))verdict.append(make('small','输入存在差异','error'));
+  if(mismatch(r)){
+   const difference=make('small',inputDifference(r),'error');
+   difference.title=difference.textContent;verdict.append(difference);
+  }
   else if(codes.includes(p.code))verdict.append(make('small',label(p.stratum)));
   tr.insertCell().textContent=ratio(p.D_over_C);
   tr.insertCell().textContent=shown(r.C?.lookups)+' / '+shown(r.D?.lookups);
@@ -233,9 +236,14 @@ function block(title,data,open=false){
  const d=make('details');d.open=open;
  d.append(make('summary',title),make('pre',typeof data==='string'?data:JSON.stringify(data,null,2)));return d;
 }
+const inputLabels={main_sha256:'规范模型',summary_sha256:'结构摘要',files:'资料数量',first_task_sha256:'首轮用户消息',sha256:'可查附件'};
 function alignment(a){
- const keys={main_sha256:'规范模型',summary_sha256:'结构摘要',files:'资料数量',first_task_sha256:'首轮用户消息',sha256:'可查附件'};
- return Object.keys(a||{}).map(k=>keys[k]+(a[k]?'一致':'不同')).join(' · ')||'暂无可核对的 C 输入';
+ return Object.keys(a||{}).map(k=>inputLabels[k]+(a[k]?'一致':'不同')).join(' · ')||'暂无可核对的 C 输入';
+}
+function inputDifference(r){
+ const c=r.history?.C?.sampling?.files??r.C?.sampling?.files??r.history_files,d=r.D?.sampling?.files;
+ return Object.entries(r.D?.alignment||{}).filter(([,ok])=>ok===false).map(([k])=>
+  k==='files'&&c!=null&&d!=null?'资料数量不同（C '+c+' / D '+d+'）':inputLabels[k]+'不同').join('、');
 }
 function historySource(meta,heading){
  const box=make('div',null,'historySource');
@@ -289,6 +297,7 @@ function rowsDetail(r,out){
  if(r.history?.C)out.append(historySource(r.history.C,'历史 C · 已关联'),make('p',pairHint(r.history.C,r),'sub'));
  if(r.extra&&r.C?.sampling&&!r.history?.C)out.append(make('p','C 第 '+r.C.submission+' 次提交 · 补查 '+r.C.lookups+' 次。','sub'));
  if(r.D?.sampling)out.append(make('p','D 第 '+r.D.submission+' 次提交 · '+alignment(r.D.alignment)+' · 补查 '+r.D.lookups+' 次。','sub'));
+ if(r.D?.sampling&&!r.extra)out.append(make('p','历史 C 仅记录了规范模型、结构摘要的指纹和资料数量，无法核对附件全文。上述取材检查与原模型解回验分别统计。','muted'));
  if(r.C?.reason||r.D?.reason||r.reason)out.append(make('p',[r.C?.reason&&'C · '+r.C.reason,r.D?.reason&&'D · '+r.D.reason,r.reason].filter(Boolean).join('\n'),'notice error'));
  out.append(make('p','截点之后的终态和总耗时只用于诊断。C 与 D 的解通过回验，也仍需核对未删去更好解的理由。','muted'));
 }

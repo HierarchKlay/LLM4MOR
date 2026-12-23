@@ -371,7 +371,7 @@ class Desk:
 
     def reference_input(self,name):
         if name in BY_NAME:
-            return self.review.get(name)
+            return archive.frozen_sampling(self.review.get(name))
         if 'C' in self.links.get(name,{}):
             return self.links[name]['C']['meta'].get('sampling')
         return self.results.get(('C',name),{}).get('sampling')

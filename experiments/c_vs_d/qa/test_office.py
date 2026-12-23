@@ -59,6 +59,7 @@ def fixture(work, package, kit):
                 dst.writestr(name, src.read(name))
         dst.writestr('review.json', json.dumps({
             NAMES[0]: dict(source_sha256=hashlib.sha256(demo).hexdigest(), files=1,
+                           sha256=hashlib.sha256(b"solve minimize objective;").hexdigest(),
                            claim=dict(kind="feasible_set", mapping="x", justification=HISTORY_ONLY),model="solve minimize objective;"),
             NAMES[1]: dict(source_sha256='mismatch', files=1, justification=HISTORY_ONLY)}))
         for name in NAMES[:4]:
@@ -243,7 +244,7 @@ def exercise(app, api):
         for mode in ('matched', 'extended'):
             response = desk.post('/preview', dict(instance=NAMES[0], context=mode))
             preview = response['task']
-            assert response['alignment']['files']
+            assert response['alignment']=={'files':True}, response['alignment']
             assert ARCHIVE_ONLY not in str(response) and HISTORY_ONLY not in str(response)
             assert len(preview['supplemental_evidence']['files']) == 1
             if mode == 'matched':
@@ -256,6 +257,9 @@ def exercise(app, api):
         desk.start('selected', names=NAMES[:1], context='matched')
         rows = desk.idle()['rows']
         assert api.tasks == [expected] and rows[0]['D']['proof'] == 'OPTIMAL', rows[0]['D']
+        assert rows[0]['D']['alignment']=={'files':True}
+        summary = json.loads(desk.get('/summary.json'))
+        assert summary['cases'][0]['D']['alignment']=={'files':True}
         detail = desk.post('/detail', dict(instance=NAMES[0]))
         assert detail['C']['claim']['justification'] == HISTORY_ONLY
         assert len(detail['D']) == 1 and detail['D'][0]['justification'] == COMMENT

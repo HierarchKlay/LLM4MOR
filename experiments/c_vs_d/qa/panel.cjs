@@ -62,7 +62,11 @@ async function main(){
   $('start').click();await wait(()=>$('count').textContent.includes('1 / 108'));
   assert.equal($('key').value,'');assert($('context').disabled);
   $('filter').value='both';$('filter').onchange();assert.equal($('results').children.length,1);
-  d.querySelector('#results .name').click();$('trace').click();
+  assert(!$('results').querySelector('.error'));
+  d.querySelector('#results .name').click();
+  assert($('content').textContent.includes('资料数量一致'));
+  assert(!$('content').textContent.includes('可查附件不同'));
+  $('trace').click();
   await wait(()=>$('content').textContent.includes('第 2 次请求'));
   assert(!$('content').textContent.includes(process.env.TEST_key));
   $('close').click();
