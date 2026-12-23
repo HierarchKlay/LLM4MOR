@@ -192,7 +192,7 @@ def _ask(client, messages, attempt, lookup, sense, sources=None):
         calls[-1].update(status="retrying", error=reason)
         publish_calls()
         name = attempt.parent.parent.parent.name
-        print(f"{name} · D · LLM 请求 {len(calls)} 失败（{reason}），"
+        print(f"{name} · LLM 请求 {len(calls)} 失败（{reason}），"
               f"{delay:g} 秒后重试 {count}/{client.retries}", flush=True)
 
     for round_no in range(QUERY_LIMIT + 1):

@@ -17,10 +17,18 @@ const badge=(text,cls='')=>make('span',text,'badge '+cls);
 const codes=['both','C_only','D_only','neither'];
 const selected=new Set();
 let state=null,cut='300',first=true,online=false,busy=false,serial=0,stamp='',view=null,viewRequest=0,errorText='',isError=false;
-const report=()=>state.paired[cut];
+let scope='fixed';
+const sample=()=>state.rows.filter(r=>scope==='all'||Boolean(r.extra)===(scope==='extra'));
+const report=()=>{
+ const b=state.paired[cut];
+ return scope==='all'||!b.by_cohort?.[scope]?b:{...b,...b.by_cohort[scope]};
+};
 const at=r=>report().rows[r.instance];
 const mismatch=r=>Object.values(r.D?.alignment||{}).includes(false);
-const selectable=r=>r.ready&&!r.D&&state.active!==r.instance;
+const tasks=(r,failed=false)=>r.ready?[...$('group').value].filter(g=>
+ (g==='D'||r.extra)&&!(state.active===r.instance&&state.group===g)&&
+ (failed?r[g]&&!r[g].valid:!r[g])):[];
+const selectable=r=>tasks(r).length>0;
 const api=()=>({base_url:$('base').value.trim(),model:$('model').value.trim(),wire:$('wire').value,key:$('key').value});
 function grid(head,rows){
  const scroll=make('div',null,'scroll'),t=make('table'),tr=t.createTHead().insertRow();
@@ -36,25 +44,36 @@ function note(){
 function configure(){
  if(offline)return;
  const running=state?.running,locked=busy||!online||running||state?.preparing;
- for(const id of ['base','model','wire','key','mode','probe'])$(id).disabled=locked;
+ for(const id of ['base','model','wire','key','mode','group','probe','openAdd'])$(id).disabled=locked;
  $('context').disabled=locked||state?.locked;
  $('stop').disabled=!running||busy||!online||state.stopping;
- put('stop',state?.stopping?'正在等待本例结束':'本例后停止');
+ put('stop',state?.stopping?'正在等待当前任务结束':'当前任务后停止');
  const extended=$('context').value==='extended';
  put('contextHelp',(extended?'增强模式可按偏移或关键词查附件，和矩阵共用每轮 4 次额度。':'先给结构样本和可用资料，每轮最多补查 4 次 MPS 行列。')+(state?.locked?' 取材方式已锁定。':''));
  if(!state)return;
+ const fixed=state.fixed_count??state.rows.length,extra=state.rows.length-fixed;
+ for(const [k,id,title,count] of [['fixed','scopeFixed','固定样本',fixed],['extra','scopeExtra','手动追加',extra],['all','scopeAll','全部',state.rows.length]]){
+   $(id).setAttribute('aria-pressed',String(scope===k));put(id,title+' '+count);
+ }
+ $('scopeExtra').disabled=!extra;$('scopeAll').disabled=!extra;
+ $('mode').querySelector('option[value=pilot]').disabled=scope!=='fixed';
+ $('groupField').hidden=scope==='fixed';
+ put('runTitle',scope==='fixed'?'运行 D 组':scope==='extra'?'运行追加算例':'运行全部样本');
+ put('scopeHint',scope==='fixed'?'沿用历史 C，只补 D。':scope==='extra'?'新例独立生成 C 和 D，可分组补跑。':'合并展示两批样本，固定样本仍沿用历史 C。');
  for(const r of state.rows)if(!selectable(r))selected.delete(r.instance);
  put('picked','已选 '+selected.size);
  $('clear').disabled=!selected.size;
  const mode=$('mode').value;
- const pending=state.rows.filter(selectable);
- const names=mode==='failed'?state.rows.filter(r=>r.ready&&r.D&&!r.D.valid).map(r=>r.instance):
-    mode==='selected'?[...selected]:mode==='pilot'?state.pilot.filter(n=>pending.some(r=>r.instance===n)):pending.map(r=>r.instance);
+ const pending=sample().filter(r=>tasks(r,mode==='failed').length &&
+   (mode!=='selected'||selected.has(r.instance))&&(mode!=='pilot'||state.pilot.includes(r.instance)));
+ const names=pending.map(r=>r.instance);
+ const counts={C:0,D:0};
+ for(const r of pending)for(const g of tasks(r,mode==='failed'))counts[g]++;
  const verbs={pilot:'开始试跑',selected:'运行所选',all:'运行待办',failed:'重试失败项'};
  put('start',verbs[mode]+' · '+names.length+' 例');
  $('start').disabled=locked||!names.length;
  const tips={pilot:'每档优先选一例。',all:'跳过已返回项，失败项单独重试。',selected:'仅运行勾选的待办，切换筛选保留勾选。',failed:'新建提交并保留旧目录，按最新提交计分。'};
- put('modeHelp',tips[mode]+(names.length&&names.length<=4?' '+names.join('、'):names.length?' 预览与连通测试不会提交算例。':' 当前范围无可运行项。'));
+ put('modeHelp',tips[mode]+(names.length?' 本次 C '+counts.C+' 项，D '+counts.D+' 项。':'')+(names.length&&names.length<=4?' '+names.join('、'):names.length?' 预览与连通测试不会提交算例。':' 当前范围无可运行项。'));
 }
 function metrics(){
  const {summary:s,strata,aligned}=report(),n=s.planned,finished=n-s.pending-s.not_ready;
@@ -64,7 +83,7 @@ function metrics(){
  $('done').style.width=(n?100*s.paired/n:0)+'%';
  $('issues').style.width=(n?100*(s.failed+s.conflict)/n:0)+'%';
  put('stage',offline?'只读预览 · 本页不检查办公机文件。点开算例可查历史 C 模型、变量映射和改写理由。':state.stage);
- const historical=state.rows.filter(r=>at(r).C.proof).length;
+ const historical=sample().filter(r=>at(r).C.proof).length;
  if(offline){
   $('frozen').hidden=false;
   put('frozenHelp',cut+' 秒截点 · 本表覆盖全部历史 C，不参与右侧尚未形成的配对。');
@@ -75,7 +94,8 @@ function metrics(){
   });
   $('frozenTable').replaceChildren(grid(['档位','例数','最优','不可行','未证毕'],historyRows));
  }
- put('scope','固定 '+n+' 例 · 历史 C 在 '+cut+' 秒内证毕 '+historical+' 例。'+(offline?'本页尚无 D 成绩。':'只运行 D，已返回 '+finished+' 例。'));
+ put('scope',scope==='fixed'?'固定 '+n+' 例 · 历史 C 在 '+cut+' 秒内证毕 '+historical+' 例。'+(offline?'本页尚无 D 成绩。':'D 已返回 '+finished+' 例。'):
+   (scope==='extra'?'手动追加':'全部样本')+' '+n+' 例 · '+cut+' 秒截点 · C 已返回 '+sample().filter(r=>r.C).length+' 例，D 已返回 '+sample().filter(r=>r.D).length+' 例。');
  $('compare').replaceChildren();
  for(const [arm,name] of [['C','改写 CP'],['D','改写 MIP']]){
   const row=make('div',null,'compareRow '+arm.toLowerCase()),bar=make('div',null,'meter'),fill=make('i');
@@ -90,7 +110,7 @@ function metrics(){
   b.onclick=()=>{$('search').value='';$('tier').value='';$('filter').value=key;drawRows();$('list').scrollTop=0;$('list').scrollIntoView({block:'nearest'})};
   $('outcomes').append(b);
  }
- put('time',s.matched_times?'共同证毕可计时 '+s.matched_times+' 例，C 更快 '+s.C_faster+'，D 更快 '+s.D_faster+'，持平 '+s.tie+'。D / C 时间几何均值 '+ratio(s.geomean_D_over_C)+'，大于 1 表示 C 更快。':s.paired?'当前无共同证毕且时间可用的算例，暂不计算时间比。':'D 返回有效结果后才统计配对。未运行、缺输入、失败和冲突都不判输赢。');
+ put('time',s.matched_times?'共同证毕可计时 '+s.matched_times+' 例，C 更快 '+s.C_faster+'，D 更快 '+s.D_faster+'，持平 '+s.tie+'。D / C 时间几何均值 '+ratio(s.geomean_D_over_C)+'，大于 1 表示 C 更快。':s.paired?'当前无共同证毕且时间可用的算例，暂不计算时间比。':'两组均有效后才统计配对。未运行、缺输入、失败和冲突都不判输赢。');
  put('hint',s.paired?'双方保可行集 '+s.feasible_set+' · 仅保最优 '+s.optimality_only+' · 存在未改写 '+s.unchanged+' · 类型未定 '+s.unknown:'查看证毕、保最优和未证毕的统计规则');
  const v=s.neither_verified;
  const strataRows=['feasible_set','optimality_only','unchanged','unknown'].map(k=>[label(k),strata[k].paired,strata[k].C_proved,strata[k].D_proved]);
@@ -100,13 +120,13 @@ function metrics(){
  const ranks=[['objective','目标'],['bound','界'],['gap','Gap']].map(([k,name])=>{const q=s['neither_'+k];return [name,q.C,q.D,q.tie,q.unranked]});
  $('open').replaceChildren(grid(['指标','C 优','D 优','持平','缺比较值'],ranks));
  if(v)$('open').append(make('p','有回验解的算例中，双方 '+v.both+'，仅 C '+v.C_only+'，仅 D '+v.D_only+'。双方均无回验解 '+v.neither+'。'));
- const extra=state.rows.filter(mismatch).length;
- put('inputInfo','C 与 D 的任务提示、建模语言限制和求解器不同。主模型、摘要指纹或资料数出现差异 '+extra+' 例。资料数相同不能保证内容完全一致。'+(state.context==='extended'?'本批启用扩展查阅，D 可获取更多附件内容。':''));
- put('foot',offline?'只读历史快照 · 运行、取材预览和新结果导出请使用办公机工作台。':state.check+' · 批次 '+state.tag+' · '+state.root);
+ const extra=sample().filter(mismatch).length;
+ put('inputInfo','C 与 D 的任务提示、建模语言限制和求解器不同。可核对的输入出现差异 '+extra+' 例。固定样本的资料数量相同不能保证内容一致。追加样本还会核对首轮用户消息和可查附件指纹。'+(state.context==='extended'?'本批启用扩展查阅，可按需获取附件内容。':''));
+ put('foot',offline?'只读历史快照 · 运行、取材预览和新结果导出请使用办公机工作台。':state.check+' · 批次 '+state.tag+' · '+state.root+' · 导出包含整个批次，CSV 的 cohort 列区分固定样本与追加算例。');
 }
 function visible(){
  const q=$('search').value.trim().toLowerCase(),tier=$('tier').value,f=$('filter').value;
- return state.rows.filter(r=>(!q||(r.instance+' '+r.id).toLowerCase().includes(q))&&(!tier||r.tier===tier)&&
+ return sample().filter(r=>(!q||(r.instance+' '+r.id).toLowerCase().includes(q))&&(!tier||r.tier===tier)&&
   (!f||at(r).code===f||(codes.includes(at(r).code)&&at(r).stratum===f)||(f==='mismatch'&&mismatch(r))));
 }
 function mark(items){
@@ -120,7 +140,7 @@ function choose(value){
 }
 function routeCell(td,row,arm){
  const p=at(row)[arm],run=row[arm];
- if(arm==='D'&&state.active===row.instance){td.append(badge('运行中','dual'));return}
+ if(arm===state.group&&state.active===row.instance){td.append(badge('运行中','dual'));return}
  if(!run){td.append(make('span',offline?'尚未运行':row.ready?'待运行':'未就绪','muted'));return}
  if(!run.valid){td.append(badge('无效','fail'),make('small',label(run.status)));return}
  if(p.proof)td.append(badge(label(p.proof),arm.toLowerCase()),' '+(p.proof_seconds==null?'':seconds(p.proof_seconds)+' s'));
@@ -140,7 +160,7 @@ function drawRows(){
   tr.classList.toggle('selected',tick.checked);
   const cell=tr.insertCell();cell.setAttribute('data-run','');cell.append(tick);
   const name=make('button',n,'plain name');name.title=n;name.onclick=()=>show(r,'metrics');
-  tr.insertCell().append(name,make('small',r.id+' · '+r.matrix.n_variables.toLocaleString()+' 变量'));
+  tr.insertCell().append(name,make('small',(r.extra?'追加 · ':'')+r.id+' · '+r.matrix.n_variables.toLocaleString()+' 变量'));
   tr.insertCell().textContent=r.subtier||r.tier;
   for(const arm of ['C','D'])routeCell(tr.insertCell(),r,arm);
   const verdict=tr.insertCell();
@@ -148,13 +168,13 @@ function drawRows(){
   if(mismatch(r))verdict.append(make('small','输入存在差异','error'));
   else if(codes.includes(p.code))verdict.append(make('small',label(p.stratum)));
   tr.insertCell().textContent=ratio(p.D_over_C);
-  tr.insertCell().textContent=shown(r.D?.lookups);
+  tr.insertCell().textContent=shown(r.C?.lookups)+' / '+shown(r.D?.lookups);
   const op=tr.insertCell(),detail=make('button','详情','plain');detail.onclick=()=>show(r,'metrics');op.append(detail);
   if(!offline&&r.ready){const inspect=make('button','预览','plain');inspect.title='仅解析首轮材料，不请求 API';inspect.disabled=state.running;inspect.onclick=()=>show(r,'input');op.append(inspect)}
   frag.append(tr);
  }
  body.replaceChildren(frag);mark(items);
- put('nrows',items.length+' / '+state.rows.length);
+ put('nrows',items.length+' / '+sample().length);
  put('tableInfo',cut+' 秒截点 · 时间比仅用于共同证毕。补查按全部候选累计。筛选只影响表格。');
  $('empty').hidden=items.length>0;
 }
@@ -163,7 +183,7 @@ function draw(force=false){
  if(first){$('base').value=state.base_url||'';$('wire').value=state.wire||'chat';$('model').value=state.model||'';first=false}
  if(state.locked)$('context').value=state.context;
  configure();note();
- const ver=[state.stage,state.active,state.running,state.locked,state.paired['300'].summary.paired,cut].join('|');
+ const ver=[scope,state.group,state.rows.length,state.stage,state.active,state.running,state.locked,state.paired['300'].summary.paired,cut].join('|');
  if(force||ver!==stamp){stamp=ver;metrics();drawRows()}
 }
 async function post(path,body){
@@ -199,11 +219,11 @@ function block(title,data,open=false){
  d.append(make('summary',title),make('pre',typeof data==='string'?data:JSON.stringify(data,null,2)));return d;
 }
 function alignment(a){
- const keys={main_sha256:'规范模型',summary_sha256:'结构摘要',files:'资料数量'};
- return Object.keys(a||{}).map(k=>keys[k]+(a[k]?'一致':'不同')).join(' · ')||'缺少可核对的历史输入';
+ const keys={main_sha256:'规范模型',summary_sha256:'结构摘要',files:'资料数量',first_task_sha256:'首轮用户消息',sha256:'可查附件'};
+ return Object.keys(a||{}).map(k=>keys[k]+(a[k]?'一致':'不同')).join(' · ')||'暂无可核对的 C 输入';
 }
 function rowsDetail(r,out){
- const p=at(r),a=r.A.snapshots.find(x=>Number(x.seconds)===Number(cut))||{};
+ const p=at(r),a=r.A?.snapshots?.find(x=>Number(x.seconds)===Number(cut))||{};
  const points=[p.C,p.D,{proof:a.proof_status,objective:a.original_objective,bound:a.original_bound,gap:a.relative_gap,incumbent_status:a.incumbent_status}];
  const runs=[r.C,r.D,r.A],data=[];
  const add=(k,fn)=>data.push([k,...runs.map((g,i)=>g?fn(g,points[i],i):null)]);
@@ -218,20 +238,23 @@ function rowsDetail(r,out){
  add('参考值核对',g=>label(g.reference));add('改写声明',g=>label(g.kind));add('源码有变化',g=>yn(g.changed));add('候选次数',g=>g.attempt);
  const reason=p.reason||'';
  out.append(make('p',label(p.code)+' · '+cut+' 秒截点'+(reason?' · '+reason:''),'sub'),
+    r.extra?grid(['指标','C · 改写 CP','D · 改写 MIP'],data.map(line=>line.slice(0,3))):
     grid(['指标','C · 改写 CP','D · 改写 MIP','A · 原 MIP（参照）'],data));
  if(p.code==='neither')out.append(make('p','目标、界、Gap 的比较结果依次为 '+[p.objective_winner,p.bound_winner,p.gap_winner].map(x=>x==='tie'?'持平':x?x+' 优':'缺比较值').join('、')+'。','sub'));
+ if(r.extra)out.append(make('p','追加来源 · '+(r.origin==='upload'?'本机选取文件':r.indexed?'instances 目录及可用索引':'instances 目录，仅矩阵')+'。独立生成两组，不使用历史 A 或 C。','muted'));
+ if(r.extra&&r.C?.sampling)out.append(make('p','C 第 '+r.C.submission+' 次提交 · 补查 '+r.C.lookups+' 次。','sub'));
  if(r.D?.sampling)out.append(make('p','D 第 '+r.D.submission+' 次提交 · '+alignment(r.D.alignment)+' · 补查 '+r.D.lookups+' 次。','sub'));
- if(r.D?.reason||r.reason)out.append(make('p',[r.D?.reason,r.reason].filter(Boolean).join('\n'),'notice error'));
+ if(r.C?.reason||r.D?.reason||r.reason)out.append(make('p',[r.C?.reason&&'C · '+r.C.reason,r.D?.reason&&'D · '+r.D.reason,r.reason].filter(Boolean).join('\n'),'notice error'));
  out.append(make('p','截点之后的终态和总耗时只用于诊断。C 与 D 的解通过回验，也仍需核对未删去更好解的理由。','muted'));
 }
-function modelDetail(data,out){
+function modelDetail(data,out,extra){
  const duo=make('div',null,'duo');
  for(const arm of ['C','D']){
   const col=make('section'),c=arm==='C',item=c?data.C:data.D?.at(-1),claim=c?item?.claim:item;
-  col.append(make('h3',c?'C · 历史 CP 改写':'D · 本次 MIP 改写',arm.toLowerCase()));
-  if(!claim)col.append(make('p',c?'没有匹配的历史改写材料。':'暂无改写材料。','muted'));
+  col.append(make('h3',c?(extra?'C · 本次 CP 改写':'C · 历史 CP 改写'):'D · 本次 MIP 改写',arm.toLowerCase()));
+  if(!claim)col.append(make('p',c&&!extra?'没有匹配的历史改写材料。':'暂无改写材料。','muted'));
   else{
-   col.append(make('p',label(claim.kind)+' · '+(c?'各轮补查 '+(item.queries||[]).join(' / ')+' 次':'末次候选'),'sub'));
+   col.append(make('p',label(claim.kind)+' · '+(c&&!extra?'各轮补查 '+(item.queries||[]).join(' / ')+' 次':'末次候选'),'sub'));
    if(claim.justification)col.append(make('p',claim.justification));
    if(claim.mapping)col.append(block('变量映射',claim.mapping));
    if(item.model)col.append(block('完整 MiniZinc 模型',item.model));
@@ -242,10 +265,10 @@ function modelDetail(data,out){
  out.append(make('p','先检查原始 x 的投影和目标是否保持，再检查扩展可行性或最优解保留条件。以下为模型的改写声明。','muted'),duo);
 }
 function traceDetail(data,out){
- if(!data.D?.length){out.append(make('p','当前还没有 D 的调用记录。'));return}
- data.D.forEach((trial,index)=>{
+ if(!data.D?.length&&!data.C_trials?.length){out.append(make('p','本批次尚无调用记录。'));return}
+ for(const [g,list] of [['C',data.C_trials],['D',data.D]])(list||[]).forEach((trial,index)=>{
   const stats=trial.interaction||{},usage=stats.usage||{};
-  out.append(make('h3','候选 '+(index+1)+' · '+label(trial.status)));
+  out.append(make('h3',g+' · 候选 '+(index+1)+' · '+label(trial.status)));
   out.append(make('p','调用 '+shown(stats.calls)+' 次 · HTTP 请求 '+shown(stats.http_attempts)+' 次 · 补查 '+shown(stats.lookups)+' 次 · 输入 / 输出 token '+shown(usage.input_tokens)+' / '+shown(usage.output_tokens),'muted'));
   if(trial.reason)out.append(make('p',trial.reason,'notice error'));
   for(const [j,call] of (trial.calls||[]).entries()){
@@ -256,7 +279,7 @@ function traceDetail(data,out){
   out.append(make('p','页面仅展示本次提交，较长内容可能截断。完整记录保留在工作目录。','muted'));
  });
 }
-async function renderDetail(tab){
+async function renderDetail(tab,arm='D'){
  const id=++viewRequest,r=state.rows.find(x=>x.instance===view),out=$('content');
  for(const item of ['metrics','models','input','trace'])$(item).setAttribute('aria-pressed',String(tab===item));
  out.replaceChildren();out.scrollTop=0;
@@ -266,14 +289,22 @@ async function renderDetail(tab){
  out.append(make('p',tab==='input'?'正在本机核对 MPS、DZN 和首轮取材。没有请求模型。':'正在读取本机记录…','sub'));
  try{
   const data=offline?{C:offline.review[r.instance],D:[]}:
-   await post(tab==='input'?'/preview':'/detail',{instance:r.instance,context:$('context').value});
+   await post(tab==='input'?'/preview':'/detail',{instance:r.instance,group:arm,context:$('context').value});
   if(id!==viewRequest)return;
   out.replaceChildren();
-  if(tab==='models')return modelDetail(data,out);
+  if(tab==='models')return modelDetail(data,out,r.extra);
   if(tab==='trace')return traceDetail(data,out);
   const t=data.task,s=data.sampling,ext=s.context==='extended';
-  out.append(make('h3',(ext?'增强取材':'对齐历史 C')+' · 首轮任务约 '+s.task_chars.toLocaleString()+' 字符'),
-   make('p',alignment(data.alignment)+'。资料数量相同不代表内容一致。','sub'),
+  if(r.extra){
+   const bar=make('div',null,'switch');
+   for(const g of ['C','D']){
+    const button=make('button',g==='C'?'C · CP 提示':'D · MIP 提示');
+    button.setAttribute('aria-pressed',String(g===arm));button.onclick=()=>renderDetail('input',g);bar.append(button);
+   }
+   out.append(bar);
+  }
+  out.append(make('h3',arm+' · '+(ext?'增强取材':r.extra?'标准取材':'对齐历史 C')+' · 首轮任务约 '+s.task_chars.toLocaleString()+' 字符'),
+   make('p',r.extra?'两组读取相同的原始数据，分别使用 CP 和 MIP 改写提示。':alignment(data.alignment)+'。资料数量相同不代表内容一致。','sub'),
    make('p','DZN '+s.data_bytes.toLocaleString()+' 字节，'+(s.data_coverage==='complete'?'全文发送':'首轮发送结构样本，求解使用全部数据')+'。资料 '+s.files+' 份，采样 '+s.sampled_chars+' / '+s.available_chars+' 字符，部分展示 '+s.partial_files+' 份。'),
    make('p','可补查 MPS 行列'+(ext&&s.files?'和列出的附件':'')+'，每个候选最多 4 次。此处没有向 API 发送数据。','muted'),
    block('结构摘要与样本',t.summary,true),block('规范 MiniZinc 主模型',t.canonical_model),
@@ -295,11 +326,106 @@ for(const sec of ['60','300'])$('s'+sec).onclick=()=>{cut=sec;if(state){metrics(
 if(offline){
  document.body.classList.add('readonly');put('desk','历史记录预览');state=offline.state;draw(true);
 }else{
+ function switchScope(next,names=[]){
+  if(!state)return;
+  scope=next;selected.clear();
+  for(const name of names)selected.add(name);
+  for(const field of ['search','filter','tier'])$(field).value='';
+  $('group').value=next==='fixed'?'D':'CD';
+  $('mode').value=next==='fixed'?'pilot':'selected';
+  $('list').scrollTop=0;
+  draw(true);
+ }
+ for(const k of ['Fixed','Extra','All'])$('scope'+k).onclick=()=>{
+  if(scope!==k.toLowerCase())switchScope(k.toLowerCase());
+ };
+ $('group').onchange=()=>{configure();drawRows()};
+ const parseNames=()=>[...new Set($('addNames').value.split(/[\n\r,，;；\t]+/).map(n=>n.trim()).filter(Boolean))];
+ let options=[],scanning=false;
+ function enableAdd(){
+  for(const key of ['closeAdd','addNames','addFiles','findChoice'])$(key).disabled=busy;
+  $('scan').disabled=busy||scanning;
+  $('submitAdd').disabled=busy||!(parseNames().length||$('addFiles').files.length);
+  put('submitAdd',busy?'校验中…':'校验并添加');
+ }
+ function addFeedback(msg,issue=false){
+  put('addResult',msg);$('addResult').hidden=!msg;$('addResult').classList.toggle('error',issue);
+ }
+ function listChoices(){
+  const text=$('findChoice').value.trim().toLowerCase(),picked=new Set(parseNames());
+  const subset=options.filter(c=>c.name.toLowerCase().includes(text));
+  $('choices').replaceChildren();
+  for(const {name,tier} of subset.slice(0,100)){
+   const button=make('button',name+' · '+tier,'minor');
+   button.disabled=picked.has(name)||busy;
+   button.onclick=()=>{
+    if(busy)return;
+    $('addNames').value=[...parseNames(),name].join('\n');listChoices();enableAdd();
+   };
+   $('choices').append(button);
+  }
+  put('choiceText',subset.length?'点击名称加入上方清单。共 '+subset.length+' 个匹配项。'+(subset.length>100?'仅显示前 100 项，可继续筛选。':''):'没有匹配的未添加文件。');
+ }
+ let currentImports=[];
+ $('openAdd').onclick=()=>{
+  currentImports=[];
+  $('addNames').value='';$('findChoice').value='';$('addFiles').value='';$('available').hidden=true;
+  put('addTag','当前批次 '+state.tag+' · 原有算例和成绩保留，同名项会跳过。');
+  addFeedback('');enableAdd();$('addDialog').showModal();
+ };
+ $('closeAdd').onclick=()=>$('addDialog').close();
+ $('addDialog').addEventListener('cancel',e=>{if(busy)e.preventDefault()});
+ $('addNames').oninput=()=>{enableAdd();if(!$('available').hidden)listChoices()};
+ $('addFiles').onchange=enableAdd;$('findChoice').oninput=listChoices;
+ $('scan').onclick=async()=>{
+  scanning=true;enableAdd();put('scan','读取中…');
+  try{
+   const data=await post('/choices',{});options=data.choices;
+   $('available').hidden=false;listChoices();
+  }catch(e){addFeedback(e.message,true)}
+  finally{scanning=false;put('scan','刷新本地算例');enableAdd()}
+ };
+ $('submitAdd').onclick=async()=>{
+  if(busy)return;
+  const names=parseNames(),files=[...$('addFiles').files],added=[],issues=[];
+  busy=true;configure();enableAdd();
+  addFeedback('正在本机校验 MPS 和规范数据，请稍候…');
+  function collect(data){added.push(...data.added);issues.push(...data.issues)}
+  try{
+   if(names.length)collect(await post('/add',{names}));
+   for(const [i,file] of files.entries()){
+    addFeedback('正在校验文件 '+(i+1)+' / '+files.length+' · '+file.name);
+    try{
+     const res=await fetch('/upload?name='+encodeURIComponent(file.name),{method:'POST',
+      headers:{'Content-Type':'application/octet-stream','X-Local-Token':token},body:file});
+     const data=await res.json();
+     if(!res.ok||!data.ok)throw new Error(data.message||'文件校验失败');
+     collect(data);
+    }catch(e){issues.push({name:file.name,reason:e.message})}
+   }
+  }catch(e){issues.push({name:'导入',reason:e.message})}
+  finally{
+   await refresh(true);busy=false;
+   const msg='已追加 '+added.length+' 例，未添加 '+issues.length+' 例。';
+   if(added.length){
+    errorText=msg+' 请确认勾选和运行组后再启动。';isError=false;
+    currentImports.push(...added);switchScope('extra',currentImports);
+   }
+   if(!issues.length)$('addDialog').close();
+   else{
+    addFeedback([msg,...issues.map(x=>x.name+' · '+x.reason)].join('\n'),true);
+    $('addNames').value=names.filter(n=>issues.some(x=>x.name===n)).join('\n');
+    $('addFiles').value='';$('available').hidden=true;
+   }
+   enableAdd();configure();
+  }
+ };
+
  $('mode').onchange=configure;$('context').onchange=configure;
  $('selectAll').onclick=()=>choose(true);$('toggle').onchange=()=>choose($('toggle').checked);
  $('clear').onclick=()=>{selected.clear();drawRows();configure()};
  $('probe').onclick=()=>{if($('form').reportValidity())action('/probe',api())};
- $('form').onsubmit=event=>{event.preventDefault();if(!$('start').disabled)action('/start',{...api(),group:'D',mode:$('mode').value,names:[...selected],context:$('context').value})};
+ $('form').onsubmit=event=>{event.preventDefault();if(!$('start').disabled)action('/start',{...api(),group:$('group').value,cohort:scope,mode:$('mode').value,names:[...selected],context:$('context').value})};
  $('stop').onclick=()=>action('/stop',{});
  window.addEventListener('pagehide',()=>{$('key').value=''});
  async function poll(){if(!busy)await refresh();setTimeout(poll,state?.running?2500:6000)}

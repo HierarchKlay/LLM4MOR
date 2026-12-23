@@ -1,8 +1,8 @@
-"""Budget-matched CP (historical C) versus MIP (D) observations.
+"""Budget-matched CP (C) versus MIP (D) observations.
 
-Only the last candidate of the current D submission is scored.  The historical
-A result, any compiler controls, generation times and reference objectives are
-never used as substitutes for missing observations.
+The fixed cohort retains its historical C. Additional instances require two
+independent submissions. Score only the last candidate of each submission.
+Never substitute A, compiler controls or reference objectives for missing data.
 """
 from collections import Counter
 import csv
@@ -128,31 +128,86 @@ def _inconsistent(c, d, minimize):
     return None
 
 
-def _row(case, record, ready, cutoff):
+def _last(record):
     attempts = (record or {}).get('attempts') or []
-    c_run, d_run = case.get('C') or {}, attempts[-1] if attempts else {}
+    return attempts[-1] if attempts else {}
+
+
+def _extra_issue(case, group, record, run, point, cutoff):
+    """Only compare the same original MPS and canonical DZN on the same clock."""
+    if (record.get('group') != group or record.get('instance', case['instance']) != case['instance']
+            or any(not case.get(k) or record.get(k) != case[k] for k in ('source_sha256', 'dzn_sha256'))):
+        return f'{group} 组别、算例或 MPS / DZN 指纹缺失或不一致'
+    protocol = record.get('protocol') or {}
+    if (protocol.get('seconds') != CUTOFFS[-1] or protocol.get('clock') != 'engine_input_wall'
+            or not _time(run.get('seconds')) or (point['proof'] and point['proof_seconds'] is None)):
+        return f'{group} 计时口径不符，或缺少 {cutoff} 秒内的证明时间'
+    started = 'cp_started' if group == 'C' else 'highs_started'
+    if run.get(started) is False or run.get('infrastructure_error') or run.get('api_error'):
+        return f'{group} 未完成有效求解'
+    return None
+
+
+def _terminal(run):
+    """Use late checked solutions only to detect contradictions, never to score."""
+    verified = run.get('verification') == 'PASS' and _q(run.get('original_objective')) is not None
+    return dict(incumbent_status='verified' if verified else None,
+                objective=run.get('original_objective') if verified else None,
+                bound=run.get('original_bound'),
+                proof=run.get('status') if not run.get('gap_limited') and not run.get('gap_termination') else None)
+
+
+def _row(case, results, ready, cutoff):
+    extra = bool(case.get('extra'))
+    name = case['instance']
+    groups = 'CD' if extra else 'D'
+    records = {g: results.get((g, name)) for g in groups}
+    c_run = _last(records['C']) if extra else case.get('C') or {}
+    d_run = _last(records['D'])
     c, d = _snapshot(c_run, cutoff), _snapshot(d_run, cutoff)
     sense = (case.get('matrix') or {}).get('sense')
-    row = dict(tier=case.get('tier'), sense=sense, C=c, D=d, stratum=_stratum(c, d),
+    row = dict(cohort='extra' if extra else 'fixed', tier=case.get('tier'), sense=sense,
+               C=c, D=d, stratum=_stratum(c, d),
                D_over_C=None, **{k + '_winner': None for k in METRICS})
 
     def finish(code, reason=''):
         return dict(row, code=code, reason=reason)
 
-    if record is None:
-        return finish('pending', '等待 D 组运行') if ready else finish('not_ready', '输入未就绪')
-    if _conflict(c_run) or _conflict(d_run):
-        return finish('conflict', '与原问题、参考值或历史结果冲突，需复核')
-    if not attempts or record.get('valid') is not True:
-        return finish('failed', 'D 运行或回验失败')
-    if (record.get('group', 'D') != 'D' or record.get('instance', case['instance']) != case['instance']
-            or any(record.get(key) and case.get(key) and record[key] != case[key]
-                   for key in ('source_sha256', 'dzn_sha256'))):
-        return finish('failed', '组别、算例或输入指纹不一致')
-    if sense not in ('min', 'max') or not all(_usable(run, point, sense, cutoff)
-                                              for run, point in ((c_run, c), (d_run, d))):
-        return finish('failed', '口径不一致，或截点、回验记录缺失')
+    missing = [g for g in groups if records[g] is None]
+    for group, run, point in (('C', c_run, c), ('D', d_run, d)):
+        if group in missing:
+            continue
+        if _conflict(run):
+            return finish('conflict', f'{group} 与原问题、参考值或历史结果冲突，需复核')
+        if group in records:
+            record = records[group]
+            if not run or record.get('valid') is not True:
+                return finish('failed', f'{group} 运行或回验失败')
+            if extra:
+                issue = _extra_issue(case, group, record, run, point, cutoff)
+                if issue:
+                    return finish('failed', issue)
+            elif (record.get('group', 'D') != 'D' or record.get('instance', name) != name
+                  or any(record.get(key) and case.get(key) and record[key] != case[key]
+                         for key in ('source_sha256', 'dzn_sha256'))):
+                return finish('failed', '组别、算例或输入指纹不一致')
+        if sense not in ('min', 'max') or not _usable(run, point, sense, cutoff):
+            return finish('failed', f'{group} 口径不一致，或截点、回验记录缺失')
+    if not ready and (missing or extra):
+        return finish('not_ready', '输入未就绪，无法核对原始 MPS')
+    if missing:
+        return finish('pending', '等待 ' + '、'.join(missing) + ' 组运行')
     minimize = sense == 'min'
+    if extra:
+        pc, pd = records['C']['protocol'], records['D']['protocol']
+        if any(pc.get(k) != pd.get(k) for k in ('workers', 'jobs', 'seed', 'rel_gap', 'abs_gap', 'context')):
+            return finish('failed', 'C 与 D 的求解参数或取材口径不一致')
+        sc, sd = (records[g].get('sampling') or {} for g in 'CD')
+        if any(not sc.get(k) or sc.get(k) != sd.get(k) for k in ('first_task_sha256', 'sha256')):
+            return finish('failed', 'C 与 D 的首轮输入或可查附件指纹缺失或不一致')
+        issue = _inconsistent(_terminal(c_run), _terminal(d_run), minimize)
+        if issue:
+            return finish('conflict', issue)
     issue = _inconsistent(c, d, minimize)
     if issue:
         return finish('conflict', issue)
@@ -217,11 +272,12 @@ def analyze(cases, results, sources=None):
         for case in cases:
             name = case['instance']
             if name in rows:
-                raise ValueError('Duplicate instance in fixed cohort')
-            rows[name] = _row(case, results.get(('D', name)), sources is None or name in sources, cutoff)
+                raise ValueError('Duplicate instance across selected cases')
+            rows[name] = _row(case, results, sources is None or name in sources, cutoff)
         strata = {label: _summary([r for r in rows.values() if r['stratum'] == label and r['code'] in PAIRED])
                   for label in STRATA}
-        report[str(cutoff)] = dict(summary=_summary(rows.values()), rows=rows, strata=strata)
+        cohorts = {key: _summary([r for r in rows.values() if r['cohort'] == key]) for key in ('fixed', 'extra')}
+        report[str(cutoff)] = dict(summary=_summary(rows.values()), rows=rows, strata=strata, cohorts=cohorts)
     return report
 
 
@@ -229,7 +285,7 @@ def csv_text(report):
     """UTF-8 with BOM. Keep original-unit rational numbers as text in the CSV."""
     buf = StringIO(newline='')
     writer = csv.writer(buf)
-    keys = ['tier', 'sense', 'code', 'reason', 'stratum', 'D_over_C'] + [m + '_winner' for m in METRICS]
+    keys = ['cohort', 'tier', 'sense', 'code', 'reason', 'stratum', 'D_over_C'] + [m + '_winner' for m in METRICS]
     writer.writerow(['instance', 'seconds'] + keys + [g + '_' + k for g in 'CD' for k in FIELDS])
     for cutoff, block in report.items():
         for name, row in block['rows'].items():

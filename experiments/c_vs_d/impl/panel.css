@@ -129,3 +129,18 @@ pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:365px;overfl
 .readonly [data-run]{display:none!important}
 @media(max-width:1050px){.layout{grid-template-columns:1fr}.insight{grid-template-columns:1fr}.fields{grid-template-columns:1fr 1fr}.wrap{width:95%}}
 @media(max-width:670px){.wrap{width:94%}.desk{display:none}.logo{font-size:16px}.export{gap:6px}.btn,.status{font-size:12px}.btn{padding:4px 7px}main{padding-top:18px}h1{font-size:21px}.padded,.insight{padding:15px}.fields,.duo{grid-template-columns:1fr}.fields{gap:9px}.tools,.tableline{padding:13px 15px 5px}.tableline{padding:3px 15px 10px}.filters{width:100%}.filters input{flex-basis:100%}.filters select{flex:1}.actions button{flex:1}.compareRow{grid-template-columns:125px 1fr 56px;gap:6px}#outcomes{gap:4px}#outcomes button{font-size:11px}.methods summary{padding:12px 14px}summary span{display:block}.cap{padding:12px}nav{padding:0 9px}nav.flex{gap:5px}nav button{font-size:12px;padding:7px 2px}#content{padding:13px}.layout{gap:12px}}
+.sampleBar{padding:11px 16px;margin:0 0 16px;gap:12px}
+#cohorts button{min-height:31px}
+#groupField{grid-column:1/-1}
+#addDialog{width:min(620px,95%)}
+.addBody{padding:4px 23px 22px}
+.addBody label{display:inline-block;font-size:14px;font-weight:620;color:var(--ink);margin:4px 0}
+.addBody textarea{display:block;width:100%;resize:vertical;min-height:70px;padding:10px 12px;font:14px/1.5 ui-monospace,monospace;color:var(--ink);border:1px solid #c8d5db;border-radius:7px}
+.addBody :is(input,textarea){margin-top:9px}
+.addBody input[type=file]{padding:8px;font-size:13px}
+#choices{max-height:146px;overflow:auto;gap:5px;margin:9px 0}
+#choices button{max-width:100%;overflow-wrap:anywhere;white-space:normal;text-align:left}
+#addResult{max-height:145px;overflow:auto}
+.addActions{margin-top:18px}
+.addActions p{min-width:150px;flex:1}
+@media(max-width:670px){.sampleBar{padding:10px}.sampleBar .switch{flex-wrap:wrap}.sampleBar .switch button{font-size:12px;padding:4px 7px}.addBody{padding:5px 13px 15px}.sampleBar #openAdd{width:100%}}

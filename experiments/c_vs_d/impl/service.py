@@ -1,4 +1,5 @@
 """A localhost-only sidecar. It never modifies the old application or its runs."""
+import additions
 import argparse, fcntl, hashlib, json, os, secrets, re, subprocess, sys, tempfile, threading, time, urllib.parse
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,7 +27,7 @@ def history():
 def match_input(stats, review):
     if not stats or not review:
         return {}
-    return {k:stats[k]==review[k] for k in ('main_sha256','summary_sha256','files') if k in stats and k in review}
+    return {k:stats[k]==review[k] for k in ('main_sha256','summary_sha256','files','first_task_sha256','sha256') if k in stats and k in review}
 
 def settings(data):
     for k in ('model','base_url','key','wire'):
@@ -80,9 +81,11 @@ def clean_export(rec):
     # Remove paths, model text, raw API traffic, sensitive connection fields and diagnostics.
     if 'attempts' not in rec:
         return dict(valid=False,status='ERROR',failure_type='worker_error',submission=rec.get('submission',1))
-    out={k:rec.get(k) for k in ('group','valid','source_sha256','dzn_sha256','evidence_count','history_evidence_count',
+    out={k:rec.get(k) for k in ('group','instance','valid','source_sha256','dzn_sha256','evidence_count','history_evidence_count',
         'sampling','evidence_count_matches','preparation_seconds','candidate_generation_seconds','wall_seconds','api_error')}
-    keys=('status solver_status verification version backend seconds solve_seconds input_seconds native_input_seconds '
+    out['protocol']={k:v for k,v in rec.get('protocol',{}).items() if k in
+        ('clock','seconds','workers','jobs','seed','rel_gap','abs_gap','context','compiler','prompt_sha256','cohort')}
+    keys=('cp_started solver_version backend_num_workers fzn_sha256 status solver_status verification version backend seconds solve_seconds input_seconds native_input_seconds '
         'adapter_seconds read_model_seconds flatten_seconds export_seconds generation_seconds verification_seconds '
         'objective bound original_objective original_bound proof_seconds first_solution_seconds attempt model_changed kind '
         'compiled model_sha256 mps_sha256 performance solver_stats progress_complete gap_limited applied_options '
@@ -99,7 +102,9 @@ def clean_export(rec):
 class Desk:
     def __init__(self,root,data):
         self.root=root
-        self.data=data
+        self.data=data.resolve()
+        self.cases=dict(BY_NAME)
+        self.busy_add=False
         self.stage=''
         self.notice=''
         self.group='D'
@@ -145,88 +150,187 @@ class Desk:
                     self.reason[name]='MPS 指纹与历史不同，请放回原文件。' if selected else '未找到历史 MPS 文件'
             except OSError:
                 self.reason[name]='无法读取原文件'
-            path=self.root/'D'/name/'current.json'
-            if path.exists():
-                record=read_json(path)
-                if (not self.profile or record.get('source_sha256',c['source_sha256'])!=c['source_sha256']
-                        or record.get('dzn_sha256',c['dzn_sha256'])!=c['dzn_sha256']
-                        or record.get('instance',name)!=name or record.get('group','D')!='D'
-                        or record.get('protocol',{}).get('context',self.profile.get('context'))!=self.profile.get('context')):
-                    raise ValueError('旧记录和当前批次不匹配，请使用新批次名')
-                self.results['D',name]=record
-        messages=[f'原始 MPS 核对通过 {len(self.sources)}/{len(CASES)}']
-        if not self.index:
-            messages.append('缺少索引，D 只使用矩阵')
-        elif not self.models:
-            messages.append('缺少 models，D 仍可使用索引说明和矩阵')
-        self.stage='。'.join(messages)
-        self.check=self.stage
+            self.load_result(c,'D')
+        for case,source in additions.restore(root,BY_NAME):
+            name=case['instance']
+            self.cases[name]=case
+            if source:
+                self.sources[name]=source
+            else:
+                self.reason[name]='追加算例副本缺失或变更，请恢复原副本'
+            for group in 'CD':
+                self.load_result(case,group)
+        self.stage=self.check
         emit(self.stage)
+
+    @property
+    def check(self):
+        nf=sum(n in self.sources for n in BY_NAME)
+        messages=[f'原始 MPS 核对通过 {nf}/{len(CASES)}']
+        if len(self.cases)>len(CASES):
+            messages.append(f'追加就绪 {len(self.sources)-nf}/{len(self.cases)-len(CASES)}')
+        if not self.index:
+            messages.append('缺少索引，仅使用矩阵')
+        elif not self.models:
+            messages.append('缺少 models，仍可使用索引说明和矩阵')
+        return '。'.join(messages)
+
+    def load_result(self,c,group):
+        name=c['instance']
+        path=self.root/group/name/'current.json'
+        if not path.exists():
+            return
+        record=read_json(path)
+        if (not self.profile or record.get('source_sha256',c['source_sha256'])!=c['source_sha256']
+                or record.get('dzn_sha256',c['dzn_sha256'])!=c['dzn_sha256']
+                or record.get('instance',name)!=name or record.get('group',group)!=group
+                or record.get('protocol',{}).get('context',self.profile.get('context'))!=self.profile.get('context')):
+            raise ValueError('旧记录和当前批次不匹配，请使用新批次名')
+        self.results[group,name]=record
+
+    def choices(self):
+        with self.lock:
+            known={name.casefold() for name in self.cases}
+        paths=additions.discover(self.data)
+        rows=additions.catalog(self.index)
+        return dict(ok=True,choices=[dict(name=name,tier=rows.get(name,{}).get('tier','P4'))
+                    for name in sorted(paths,key=str.casefold) if name.casefold() not in known])
+
+    def add(self,data,upload=None):
+        names=data.get('names')
+        if not isinstance(names,list) or not names or any(not isinstance(n,str) for n in names):
+            raise ValueError('请填写算例名，或选择一个或多个文件')
+        with self.lock:
+            self.available()
+            known={name.casefold() for name in self.cases}
+            number=1+max((int(c['id'][4:]) for c in self.cases.values() if c.get('extra')),default=0)
+            self.busy_add=True
+        added,issues=[],[]
+        try:
+            paths={} if upload else additions.discover(self.data)
+            rows={} if upload else additions.catalog(self.index)
+            for i,raw in enumerate(names,1):
+                self.stage=f'本地校验 {i}/{len(names)} · {raw[:100]}'
+                try:
+                    case,source=additions.add_one(self.root,raw.strip(),paths,known,rows,number,worker_env(),upload)
+                except (OSError,ValueError) as exc:
+                    issues.append(dict(name=raw,reason=str(exc)[:360]))
+                    continue
+                name=case['instance']
+                with self.lock:
+                    self.cases[name]=case
+                    self.sources[name]=source
+                    known.add(name.casefold())
+                    added.append(name)
+                    number+=1
+            if added:
+                save_json(self.root/'mip-rewrite-summary.json',self.summary())
+            return dict(ok=True,added=added,issues=issues)
+        finally:
+            with self.lock:
+                self.busy_add=False
+                self.stage=f'已追加 {len(added)} 例，未添加 {len(issues)} 例。未运行求解。'
+
     def pilot(self):
         return [PILOT[t] if PILOT.get(t) in names else min(names,key=lambda n:BY_NAME[n]['matrix']['n_nonzeros'])
                 for t in ('P3','P4','P2','P1')
                 if (names:=[n for n in BY_NAME if n in self.sources and BY_NAME[n]['tier']==t])]
 
+    def reference_input(self,name):
+        if name in BY_NAME:
+            return self.review.get(name)
+        return self.results.get(('C',name),{}).get('sampling')
+
     def pairs(self):
         with self.lock:
-            report=analyze(CASES,self.results,self.sources)
-            # Sensitivity check using only measurements available in both archives.
+            cases=list(self.cases.values())
+            report=analyze(cases,self.results,self.sources)
             aligned=[]
-            for c in CASES:
+            for c in cases:
                 n=c['instance']
-                a=match_input(self.results.get(('D',n),{}).get('sampling'),self.review.get(n))
-                if len(a)==3 and all(a.values()):
+                a=match_input(self.results.get(('D',n),{}).get('sampling'),self.reference_input(n))
+                if {'main_sha256','summary_sha256','files'}<=a.keys() and all(a.values()):
                     aligned.append(c)
             subset=analyze(aligned,self.results,self.sources)
             for t in report:
                 report[t]['aligned']=subset[t]['summary']
+                report[t]['by_cohort']={}
+            if len(cases)>len(CASES):
+                for scope,extra in [('fixed',False),('extra',True)]:
+                    split=analyze([c for c in cases if bool(c.get('extra'))==extra],self.results,self.sources)
+                    for t,b in report.items():
+                        b['by_cohort'][scope]=dict(strata=split[t]['strata'],summary=b['cohorts'][scope],
+                                                  aligned=subset[t]['cohorts'][scope])
             return report
 
     def state(self):
         with self.lock:
             rows=[]
-            for c in CASES:
+            for c in self.cases.values():
                 name=c['instance']
-                row={k:c[k] for k in ('id','instance','tier','subtier','matrix')}
-                row.update(ready=name in self.sources,reason=self.reason.get(name,''),
-                           A=group_view(c['A']),C=group_view(c['C']),D=None,history_files=c.get('evidence_count'))
-                row['A']['snapshots']=c['A']['performance']['checkpoints']
-                rec=self.results.get(('D',name))
-                if rec and rec.get('attempts'):
-                    row['D']=group_view(rec['attempts'][-1],rec)
-                    row['D']['sampling']=rec.get('sampling')
-                    row['D']['alignment']=match_input(rec.get('sampling'),self.review.get(name))
-                    row['D']['lookups']=sum((a.get('interaction') or {}).get('lookups',0) for a in rec['attempts'])
-                elif rec:
-                    row['D']=dict(valid=False,status='ERROR',reason=rec.get('reason','任务中断'))
+                row={k:c[k] for k in ('id','instance','tier','subtier','matrix','origin','indexed') if k in c}
+                row.update(ready=name in self.sources,reason=self.reason.get(name,''),extra=bool(c.get('extra')),
+                           A=None,C=None,D=None,history_files=c.get('evidence_count'))
+                if not row['extra']:
+                    row['A']=group_view(c['A'])
+                    row['A']['snapshots']=c['A']['performance']['checkpoints']
+                    row['C']=group_view(c['C'])
+                for group in ('CD' if row['extra'] else 'D'):
+                    rec=self.results.get((group,name))
+                    if rec and rec.get('attempts'):
+                        item=group_view(rec['attempts'][-1],rec)
+                        item['sampling']=rec.get('sampling')
+                        if group=='D':
+                            item['alignment']=match_input(rec.get('sampling'),self.reference_input(name))
+                        item['lookups']=sum((a.get('interaction') or {}).get('lookups',0) for a in rec['attempts'])
+                        row[group]=item
+                    elif rec:
+                        row[group]=dict(valid=False,status='ERROR',reason=rec.get('reason','任务中断'))
                 rows.append(row)
-            return dict(running=self.running,stage=self.stage,group='D',notice=self.notice,base_url=self.base,
+            return dict(running=self.running,stage=self.stage,group=self.group,notice=self.notice,base_url=self.base,
                         model=self.model,wire=self.wire,root=str(self.root),rows=rows,paired=self.pairs(),
                         context=self.profile.get('context','matched'),locked=bool(self.profile),check=self.check,
+                        fixed_count=len(CASES),extra_count=len(rows)-len(CASES),
                         active=self.active,pilot=self.pilot(),tag=self.root.name,revision=REVISION,
-                        stopping=self.running and self.stop.is_set(),preparing=self.busy_preview or self.busy_probe)
+                        stopping=self.running and self.stop.is_set(),
+                        preparing=self.busy_preview or self.busy_probe or self.busy_add)
 
     def summary(self):
         with self.lock:
             rows=[]
-            for c in CASES:
-                r={k:c[k] for k in ('id','instance','tier','subtier','matrix','A','C','source_sha256','dzn_sha256')}
-                r['ready']=r['instance'] in self.sources
-                rec=self.results.get(('D',r['instance']))
-                if rec:
-                    r['D']=clean_export(rec)
-                    r['D']['alignment']=match_input(rec.get('sampling'),self.review.get(r['instance']))
+            for c in self.cases.values():
+                r={k:c[k] for k in ('id','instance','tier','subtier','matrix','A','C','source_sha256',
+                                    'dzn_sha256','origin','indexed') if k in c}
+                name=c['instance']
+                r.update(ready=name in self.sources,extra=bool(c.get('extra')))
+                for group in ('CD' if r['extra'] else 'D'):
+                    rec=self.results.get((group,name))
+                    if rec:
+                        r[group]=clean_export(rec)
+                        if group=='D':
+                            r[group]['alignment']=match_input(rec.get('sampling'),self.reference_input(name))
                 rows.append(r)
             return dict(format='llm4mor-cd-v2',planned=len(rows),protocol=POLICY,revision=REVISION,
                 context=self.profile.get('context'),model=self.profile.get('model'),wire=self.profile.get('wire'),
                 cases=rows,paired=self.pairs())
 
-    def task_input(self,name,dest,context):
-        return dict(group='D',instance=name,source=str(self.sources[name]),folder=str(dest),context=context,
-                    index=str(self.index) if self.index else None,models=str(self.models) if self.models else None)
+    def task_input(self,name,dest,context,group='D'):
+        case=self.cases[name]
+        indexed=not case.get('extra') or case.get('indexed')
+        expected={}
+        if case.get('extra'):
+            sibling=self.results.get(('D' if group=='C' else 'C',name),{})
+            if sibling.get('valid'):
+                stats=sibling.get('sampling') or {}
+                expected={k:stats[k] for k in ('first_task_sha256','sha256') if k in stats}
+        return dict(group=group,instance=name,source=str(self.sources[name]),folder=str(dest),context=context,
+                    expected_input=expected,
+                    extra_case=case if case.get('extra') else None,
+                    index=str(self.index) if indexed and self.index else None,
+                    models=str(self.models) if indexed and self.models else None)
 
     def available(self):
-        if self.running or self.busy_preview or self.busy_probe:
+        if self.running or self.busy_preview or self.busy_probe or self.busy_add:
             raise ValueError('工作台正在处理任务，请稍后重试')
 
     def preview(self,data):
@@ -236,19 +340,22 @@ class Desk:
             self.available()
             if not isinstance(name,str) or name not in self.sources:
                 raise ValueError('该算例的 MPS 未就绪，无法预览')
+            group=data.get('group','D')
+            if group!='D' and not (group=='C' and self.cases[name].get('extra')):
+                raise ValueError('只能预览追加算例的 C 和全部算例的 D')
             self.busy_preview=True
         try:
             # Isolate large parsing jobs from the server and release their memory at exit.
             with tempfile.TemporaryDirectory(prefix='input-',dir=self.root) as tmp:
                 dest=Path(tmp)
-                cfg=dict(self.task_input(name,dest,context),preview=True)
+                cfg=dict(self.task_input(name,dest,context,group),preview=True)
                 p=subprocess.run([sys.executable,'-EsB',str(HERE/'engine.py')],cwd=dest,env=worker_env(),
                                  input=json.dumps(cfg),capture_output=True,text=True)
                 if p.returncode or not (dest/'preview.json').exists():
                     err=dest/'error.json'
                     raise ValueError(read_json(err)['reason'] if err.exists() else '读取输入失败，请检查磁盘和内存')
                 preview=read_json(dest/'preview.json')
-                return dict(ok=True,instance=name,alignment=match_input(preview['sampling'],self.review.get(name)),**preview)
+                return dict(ok=True,instance=name,alignment=match_input(preview['sampling'],self.reference_input(name)) if group=='D' else {},**preview)
         finally:
             with self.lock:
                 self.busy_preview=False
@@ -269,14 +376,22 @@ class Desk:
 
     def detail(self,data):
         name=data.get('instance')
-        if not isinstance(name,str) or name not in BY_NAME:
+        if not isinstance(name,str) or name not in self.cases:
             raise ValueError('无效的算例')
+        trials=self.trials('C',name) if self.cases[name].get('extra') else []
+        c=self.review.get(name)
+        if trials:
+            last=trials[-1]
+            c=dict(claim={k:last[k] for k in ('kind','mapping','justification')},model=last['model'])
+        return dict(ok=True,C=c,C_trials=trials,D=self.trials('D',name))
+
+    def trials(self,group,name):
         with self.lock:
-            rec=self.results.get(('D',name),{})
-        info=dict(ok=True,C=self.review.get(name),D=[])
+            rec=self.results.get((group,name),{})
+        trials=[]
         if not rec.get('attempts'):
-            return info
-        base=(self.root/'D'/name).resolve()
+            return trials
+        base=(self.root/group/name).resolve()
         root=(base/rec['directory']).resolve()
         if root.parent!=base or not root.is_relative_to(self.root.resolve()):
             raise ValueError('无效的记录路径')
@@ -296,27 +411,31 @@ class Desk:
                     break
                 answer=attempt/f'query-{j}.txt'
                 calls.append(dict(input=excerpt(prompt,240000),output=excerpt(answer if answer.exists() else attempt/'reply.txt')))
-            info['D'].append(dict(status=trial.get('status'),kind=trial.get('kind'),model=excerpt(model),
+            trials.append(dict(status=trial.get('status'),kind=trial.get('kind'),model=excerpt(model),
                 mapping=trial.get('mapping'),justification=trial.get('justification'),
                 reason=trial.get('failure_reason'),interaction=trial.get('interaction'),calls=calls))
-        return info
+        return trials
 
     def start(self,data):
         with self.lock:
             self.available()
             g,mode=data.get('group','D'),data.get('mode')
-            if g!='D' or mode not in ('pilot','all','selected','failed'):
-                raise ValueError('仅可运行 D，请核对范围')
-            todo=[n for n in BY_NAME if n in self.sources]
+            scope=data.get('cohort','all')
+            if (g not in ('D','C','CD') or mode not in ('pilot','all','selected','failed')
+                    or scope not in ('all','fixed','extra')):
+                raise ValueError('请核对运行组和范围')
+            allowed={n for n,c in self.cases.items() if scope=='all' or bool(c.get('extra'))==(scope=='extra')}
+            names=list(self.cases)
             if mode=='pilot':
-                todo=self.pilot()
+                names=self.pilot()
             if mode=='selected':
                 names=data.get('names')
-                if not isinstance(names,list) or not names or any(type(n) is not str or n not in BY_NAME for n in names):
-                    raise ValueError('请先勾选待运行的算例')
-                todo=[n for n in dict.fromkeys(names) if n in self.sources]
-            todo=[n for n in todo if not self.results.get((g,n),{}).get('valid')
-                  and ((mode=='failed') == ((g,n) in self.results))]
+                if not isinstance(names,list) or not names or any(type(n) is not str or n not in allowed for n in names):
+                    raise ValueError('请先勾选当前范围内的算例')
+            todo=[(arm,n) for n in dict.fromkeys(names) if n in allowed and n in self.sources
+                  for arm in g if (arm=='D' or self.cases[n].get('extra'))
+                  and not self.results.get((arm,n),{}).get('valid')
+                  and ((mode=='failed') == ((arm,n) in self.results))]
             if not todo:
                 raise ValueError('所选范围没有就绪的待运行项。失败项请用单独的重试入口。')
             context=context_of(data)
@@ -331,15 +450,16 @@ class Desk:
             self.base,self.model,self.wire=con['base_url'],con['model'],con['wire']
             self.running=True
             self.stop.clear()
-            self.stage=f'D 待运行 {len(todo)} 例'
+            self.group=todo[0][0]
+            self.stage=f'{g} 待运行 {len(todo)} 个任务'
             self.notice=''
             threading.Thread(target=self.loop,args=(g,todo,con),daemon=False).start()
-            return f'已启动 D 组，共 {len(todo)} 例'
+            return f'已启动 {g}，共 {len(todo)} 个任务'
 
-    def loop(self,g,todo,con):
+    def loop(self,requested,todo,con):
         done,ok=0,0
         try:
-            for i,n in enumerate(todo,1):
+            for i,(g,n) in enumerate(todo,1):
                 if self.stop.is_set():
                     break
                 prefix=f'{g} · {i}/{len(todo)} · {n} · '
@@ -348,8 +468,9 @@ class Desk:
                 base=self.root/g/n
                 base.mkdir(exist_ok=True,parents=True)
                 dest=Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S-'),dir=base))
+                self.group=g
                 self.active=n
-                payload=dict(con,**self.task_input(n,dest,self.profile['context']))
+                payload=dict(con,**self.task_input(n,dest,self.profile['context'],g))
                 env=worker_env()
                 with (dest/'error.log').open('wb') as err, subprocess.Popen(
                         [sys.executable,'-EsB',str(HERE/'engine.py')],cwd=dest,env=env,
@@ -381,7 +502,7 @@ class Desk:
         finally:
             con.clear()
             with self.lock:
-                self.stage=f'{g} 本批返回 {done}/{len(todo)}，有效 {ok}，失败或无效 {done-ok}'
+                self.stage=f'{requested} 本批返回 {done}/{len(todo)}，有效 {ok}，失败或无效 {done-ok}'
                 self.running=False
                 self.active=None
                 emit(self.stage)
@@ -421,14 +542,31 @@ def serve(desk,port):
             if self.path=='/pairs.csv': return self.reply(csv_text(desk.pairs()).encode(),download='llm4mor-cd.csv',mime='text/csv')
             return self.reply({},404)
         def do_POST(self):
-            if (not self.validhost() or self.headers.get('X-Local-Token')!=token
-                 or self.headers.get_content_type()!='application/json'):
+            if not self.validhost() or self.headers.get('X-Local-Token')!=token:
                 return self.reply(dict(ok=False,message='请刷新页面'),403)
             try:
+                url=urllib.parse.urlsplit(self.path)
                 n=int(self.headers['Content-Length'] or 0)
-                if not 0<n<=16384: raise ValueError('请求长度异常')
+                if url.path=='/upload' and self.headers.get_content_type()=='application/octet-stream':
+                    raw=urllib.parse.parse_qs(url.query).get('name',[''])[0]
+                    additions.stem(raw,True)
+                    if n<=0: raise ValueError('文件为空')
+                    with tempfile.TemporaryDirectory(dir=desk.root,prefix='upload-') as tmp:
+                        path=Path(tmp)/'incoming'
+                        with path.open('wb') as dest:
+                            while n:
+                                part=self.rfile.read(min(n,1024*1024))
+                                if not part: raise ValueError('文件传输中断')
+                                n-=len(part)
+                                dest.write(part)
+                        return self.reply(desk.add({'names':[raw]},upload=path))
+                if self.headers.get_content_type()!='application/json':
+                    return self.reply(dict(ok=False,message='请求类型无效'),403)
+                if not 0<n<=131072: raise ValueError('请求长度异常')
                 data=json.loads(self.rfile.read(n))
                 if not isinstance(data,dict): raise ValueError('格式错误')
+                if self.path=='/add': return self.reply(desk.add(data))
+                if self.path=='/choices': return self.reply(desk.choices())
                 if self.path=='/preview': return self.reply(desk.preview(data))
                 if self.path=='/probe': return self.reply(desk.probe(data))
                 if self.path=='/detail': return self.reply(desk.detail(data))
@@ -436,7 +574,7 @@ def serve(desk,port):
                     msg=desk.start(data)
                 elif self.path=='/stop':
                     desk.stop.set()
-                    msg='本例返回后停止'
+                    msg='当前任务返回后停止'
                 else: return self.reply({},404)
                 return self.reply(dict(ok=True,message=msg))
             except (ValueError,TypeError,OSError) as e:

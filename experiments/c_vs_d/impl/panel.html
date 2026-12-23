@@ -27,6 +27,17 @@
   <div><h1>改写成 CP，还是保留 MIP？</h1><p id="scope" class="sub">读取历史 C 和待运行的 D</p></div>
   <div class="facts flex"><span>单线程</span><span>种子 0</span><span>Gap 0</span><span>300 秒 / 候选</span></div>
  </div>
+ <section class="panel flex between sampleBar" data-run aria-label="样本管理">
+  <div class="flex">
+   <div class="switch" id="cohorts" role="group" aria-label="样本范围">
+    <button id="scopeFixed" aria-pressed="true">固定样本</button>
+    <button id="scopeExtra" aria-pressed="false">手动追加</button>
+    <button id="scopeAll" aria-pressed="false">全部</button>
+   </div>
+   <span class="muted" id="scopeHint">切换样本会同步更新运行范围与统计。</span>
+  </div>
+  <button id="openAdd" class="primary" disabled>＋ 添加算例</button>
+ </section>
  <div class="layout" id="layout">
   <section class="panel padded" id="frozen" hidden>
    <h2>历史 C · 按资料档位查看</h2>
@@ -35,17 +46,18 @@
    <p class="muted">P1 有 AMPL 和配套数据，P2 有建模源码或模板，P3 有描述或数据，P4 只有矩阵。档位依据历史索引划分。</p>
   </section>
   <form class="panel padded" id="form" autocomplete="off" data-run>
-   <div class="flex between"><h2>运行 D 组</h2><button class="minor" type="button" id="probe" disabled>测试 API 连接</button></div>
+   <div class="flex between"><h2 id="runTitle">运行 D 组</h2><button class="minor" type="button" id="probe" disabled>测试 API 连接</button></div>
    <div class="fields">
     <label>API 基础地址<input type="text" id="base" spellcheck="false" placeholder="内网服务前缀，通常以 /v1 结尾" required></label>
     <label>接口协议<select id="wire"><option value="chat">Chat Completions</option><option value="responses">Responses</option></select></label>
     <label>模型标识<input type="text" id="model" spellcheck="false" placeholder="沿用上轮的实际部署名" required></label>
     <label>API 密钥<input type="password" id="key" autocomplete="new-password" spellcheck="false" placeholder="仅用于本次请求"></label>
-    <label>输入材料<select id="context"><option value="matched">对齐历史 C · 矩阵按需查</option><option value="extended">增强 · 可追加查阅附件</option></select></label>
+    <label id="groupField" hidden>运行组<select id="group"><option value="D">D · 改写 MIP</option><option value="CD">C + D · 自动补齐</option><option value="C">C · 改写 CP</option></select></label>
+    <label>输入材料<select id="context"><option value="matched">标准 · 矩阵按需查</option><option value="extended">增强 · 可追加查阅附件</option></select></label>
     <label>运行范围<select id="mode"><option value="pilot">四档试跑</option><option value="selected">仅勾选的待运行项</option><option value="all">全部待运行项</option><option value="failed">只重试失败项</option></select></label>
    </div>
    <p class="muted" id="contextHelp"></p>
-   <div class="flex actions"><button class="primary" id="start" disabled>开始试跑</button><button type="button" id="stop" disabled>本例后停止</button></div>
+   <div class="flex actions"><button class="primary" id="start" disabled>开始试跑</button><button type="button" id="stop" disabled>当前任务后停止</button></div>
    <p id="modeHelp" class="muted"></p>
    <p id="note" class="notice" hidden role="status"></p>
   </form>
@@ -67,7 +79,7 @@
   <summary>比较口径与分层统计<span id="hint"></span></summary>
   <div class="insight">
    <div><h3>同一批算例，两条改写路线</h3>
-    <p>历史 C 使用 CP-SAT，D 使用 HiGHS。A 是原始 MPS 的历史参照，仅在详情显示。固定样本来自此前选中 CP 并保留了有效 C 记录的实例。结论只适用于这批样本。</p>
+    <p>C 使用 CP-SAT，D 使用 HiGHS。固定样本沿用历史 C，详情保留 A 参照。手动追加的算例跳过路线选择，从同一份 MPS 独立生成 C 和 D，不补造 A。两批样本的来源和选取方式不同，建议分别报告。</p>
     <p>两组按相同墙钟截点读取证明，计入各自展平、导出或读入及求解。生成与回验另列。证毕包括证明最优或不可行。只有共同证毕且时间可用才计算 D / C 时间比。回验通过只说明候选解满足原模型，仍需检查投影及保最优证明。</p>
     <p id="inputInfo"></p>
    </div>
@@ -96,13 +108,38 @@
   <div class="scroll" id="list">
    <table><thead><tr>
     <th data-run><input type="checkbox" id="toggle" aria-label="切换当前筛选内的待运行项"></th><th>算例</th><th>档位</th>
-    <th class="c">C · CP-SAT</th><th class="d">D · HiGHS</th><th>配对结论</th><th>D / C 时间</th><th>D 补查</th><th>操作</th>
+    <th class="c">C · CP-SAT</th><th class="d">D · HiGHS</th><th>配对结论</th><th>D / C 时间</th><th>补查 C / D</th><th>操作</th>
    </tr></thead><tbody id="results"></tbody></table>
    <p id="empty" hidden>没有符合筛选条件的算例。</p>
   </div>
  </section>
  <footer id="foot" class="muted"></footer>
 </main>
+<dialog id="addDialog" aria-labelledby="addTitle">
+ <div class="flex between cap">
+  <div><h2 id="addTitle">添加算例</h2><p class="muted" id="addTag"></p></div>
+  <button id="closeAdd" class="minor">关闭</button>
+ </div>
+ <div class="addBody">
+  <div class="flex between"><label for="addNames">按名称添加</label><button class="plain" id="scan">查看本地可选算例</button></div>
+  <p class="muted">从数据目录的 instances 及其子目录查找。可带扩展名，每行一个或用逗号分隔。</p>
+  <textarea id="addNames" rows="4" spellcheck="false" placeholder="输入算例名或粘贴清单" autofocus></textarea>
+  <div id="available" hidden>
+   <input type="search" id="findChoice" placeholder="筛选本地文件" aria-label="筛选本地文件">
+   <div id="choices" class="flex"></div>
+   <p id="choiceText" class="muted"></p>
+  </div>
+  <div class="rule"></div>
+  <label for="addFiles">或直接选择本机文件</label>
+  <p class="muted">可多选纯整数 .mps 和 .mps.gz。直接选文件只读矩阵。希望取用索引资料时，请按名称添加。</p>
+  <input id="addFiles" type="file" accept=".mps,.mps.gz,.gz" multiple>
+  <p class="notice" id="addResult" role="status" hidden></p>
+  <div class="flex between addActions">
+   <p class="muted">仅在本机校验并保存副本。添加时不请求模型，不启动求解。</p>
+   <button class="primary" id="submitAdd" disabled>校验并添加</button>
+  </div>
+ </div>
+</dialog>
 <dialog id="detail" aria-labelledby="title">
  <div class="flex between cap"><div><h2 id="title"></h2><p class="muted" id="info"></p></div><button id="close" autofocus>关闭</button></div>
  <nav class="flex" id="tabs"><button id="metrics">结果对照</button><button id="models">模型与证明</button><button id="input" data-run>首轮输入预览</button><button id="trace" data-run>调用记录</button></nav>

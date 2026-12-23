@@ -41,7 +41,7 @@ def demo():
 
 def build(args):
     entries={'__main__.py': (ROOT/'launcher.py').read_bytes()}
-    for pattern in ('*.py','mip_to_cp/*.py','panel.html','panel.css','panel.js','mip_prompt.txt',
+    for pattern in ('*.py','mip_to_cp/*.py','panel.html','panel.css','panel.js','mip_prompt.txt','mip_to_cp/cp_prompt.txt',
                     'demo.mps','linear.msc','LICENSE'):
         for p in SRC.glob(pattern):
             if p.is_symlink():

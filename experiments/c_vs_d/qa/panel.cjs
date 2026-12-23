@@ -53,6 +53,53 @@ async function main(){
   d.querySelector('#results .name').click();$('trace').click();
   await wait(()=>$('content').textContent.includes('第 2 次请求'));
   assert(!$('content').textContent.includes(process.env.TEST_key));
+  $('close').click();
+
+  // The operator may cancel the dialog, then append ordinary and compressed
+  // MPS names from a nested directory. Addition alone must not start a solve.
+  const extra=JSON.parse(process.env.TEST_extra);
+  const names=()=>Array.from(d.querySelectorAll('#results .name'),el=>el.textContent);
+  const showsExtras=()=>names().length===extra.length&&extra.every(n=>names().includes(n));
+  await wait(()=>!$('openAdd').disabled);
+  $('openAdd').click();assert($('addDialog').open);
+  $('closeAdd').click();assert(!$('addDialog').open);
+  assert.deepEqual(names(),['mock-case-001']);
+  $('search').value='';$('search').oninput();$('filter').value='';$('filter').onchange();
+  $('openAdd').click();assert($('addDialog').open);
+  $('scan').click();
+  await wait(()=>!$('available').hidden&&$('choices').children.length===extra.length);
+  $('findChoice').value=extra[0];$('findChoice').oninput();
+  assert.equal($('choices').children.length,1);
+  $('choices').firstElementChild.click();assert.equal($('addNames').value,extra[0]);
+  $('addNames').value=extra[0]+', '+extra[1]+'.mps.gz\n'+extra[2]+'.mps';
+  $('addNames').dispatchEvent(new dom.window.Event('input',{bubbles:true}));
+  assert(!$('submitAdd').disabled);
+  $('submitAdd').click();
+  await wait(()=>showsExtras()&&(!$('addDialog').open||!$('closeAdd').disabled));
+  if($('addDialog').open)$('closeAdd').click();
+  assert.equal($('group').value,'CD');assert.equal($('mode').value,'selected');
+  assert.equal($('picked').textContent,'已选 '+extra.length);
+  assert.equal(d.querySelectorAll('#results input[type=checkbox]:checked').length,extra.length);
+  assert($('count').textContent.includes('0 / '+extra.length));
+  assert($('modeHelp').textContent.includes('C 3 项，D 3 项'));
+  $('group').value='C';$('group').onchange();
+  assert($('modeHelp').textContent.includes('C 3 项，D 0 项'));
+  $('group').value='CD';$('group').onchange();
+  // Opening an extra case must work even though all three records are absent.
+  d.querySelector('#results .name').click();
+  assert($('detail').open&&$('content').textContent.includes('原单位目标'));
+  assert(!$('content').textContent.includes('A · 原 MIP'));
+  $('input').click();
+  await wait(()=>$('content').textContent.includes('规范 MiniZinc 主模型'));
+  $('content').querySelector('.switch button').click();
+  await wait(()=>$('content').textContent.includes('C · 标准取材')&&$('content').textContent.includes('CP-SAT'));
+  $('close').click();
+  $('scopeFixed').click();await wait(()=>names().length===108);
+  assert(extra.every(n=>!names().includes(n)));
+  assert($('count').textContent.includes('1 / 108'));
+  $('scopeAll').click();await wait(()=>names().length===108+extra.length);
+  assert(extra.every(n=>names().includes(n))&&names().includes('mock-case-001'));
+  $('scopeExtra').click();await wait(showsExtras);
   assert.deepEqual(errors,[]);
  }finally{dom.window.close()}
  if(snapshot){
@@ -67,6 +114,6 @@ async function main(){
    assert.deepEqual(errors,[]);
   }finally{page.window.close()}
  }
- console.log('PASS · dashboard actions, input preview, model review, API probe, selection, paired status, trace and filters');
+ console.log('PASS · dashboard actions, input preview, model review, API probe, selection, paired status, trace, manual additions and cohort filters');
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

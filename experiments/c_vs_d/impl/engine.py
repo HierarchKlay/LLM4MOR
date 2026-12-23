@@ -1,4 +1,4 @@
-"""Fixed-cohort linear MIP experiment. Only the frozen candidate sees the evaluation data."""
+"""Historical D and independent C/D workers for new cases. References are post-run only."""
 import json, sys, os, subprocess, re, gzip, hashlib, signal, threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,6 +14,7 @@ from mip_to_cp.lookup import lookup
 from mip_to_cp.mps import read_mps
 from mip_to_cp.reference import compare_reference
 from mip_to_cp.performance import annotate_performance, _admissible
+from mip_to_cp.cp_adapter import CP_PROMPT, CP_HINT, cp_guard, solve_cp_trial
 from dlinear import build
 
 HERE = Path(__file__).resolve().parent
@@ -111,7 +112,7 @@ def export_deadline(deadline):
             signal.setitimer(signal.ITIMER_REAL,0)
             signal.signal(signal.SIGALRM,previous)
 
-def repair_hint(reason):
+def repair_hint(reason, group='D'):
     """Send fixed hints and model coordinates only. Native logs stay local."""
     if reason.startswith('MiniZinc compilation failed'):
         where=re.search(r'\bmodel\.mzn:(\d{1,6})(?:\.(\d{1,6}))?',reason)
@@ -120,6 +121,10 @@ def repair_hint(reason):
                                     'undefined identifier','array index out of bounds')
                        if k in reason.lower()),'compilation error')
         return f'MiniZinc {category}{position}. Check declarations, syntax, types and array indices.'
+    if group=='C' and reason.startswith(('CP guard:', 'MiniZinc', 'Unsupported MiniZinc',
+            'Expected a public', 'Expected a scalar', 'The solve', 'Expected one',
+            'Expected objective', 'Generated MiniZinc', 'CP-SAT', 'Expected an integer solution')):
+        return CP_HINT
     for prefixes,hint in (
         (('original row ','invalid integer value','Failed Integrality','Invalid projection'),
          'The projected x failed original feasibility or integrality checks. Restore all original bounds and row sides.'),
@@ -138,9 +143,11 @@ def repair_hint(reason):
     ):
         if reason.startswith(prefixes):
             return hint
+    if group=='C':
+        return 'The candidate failed validation. Recheck the CP model, x projection and response format.'
     return 'The candidate failed validation. Recheck the full linear model, projection and response format.'
 
-def check_reference(run, case, model, budget):
+def check_reference(run, case, model, budget, group='D'):
     # Post-run only, never use A/C to retry or pick a candidate.
     bases={k:case[k] for k in ('A','C') if k in case}
     conflict=compare(run,bases,model.sense)
@@ -157,11 +164,12 @@ def check_reference(run, case, model, budget):
         run['contradiction']=conflict
     annotate_performance(run,objective_scale=model.objective_scale,objective_reduction=model.objective_reduction,
         limit_seconds=budget,checkpoints=[60],sense=model.sense)
-    run['valid']=_admissible(run) and bool(run.get('highs_started')) and not run.get('watchdog')
+    started='cp_started' if group=='C' else 'highs_started'
+    run['valid']=_admissible(run) and bool(run.get(started)) and not run.get('watchdog')
     if not run['valid']:
         run['failure_reason']=(run.get('verification_error') or conflict or
             (run['reference_comparison']['reason'] if run['reference_comparison']['status']=='CONTRADICTION' else None)
-            or run.get('diagnostic') or 'No valid HiGHS result')
+            or run.get('diagnostic') or ('No valid CP-SAT result' if group=='C' else 'No valid HiGHS result'))
     run['bound_scope']='candidate_model_in_original_units'
 
 def solve_trial(model, source, folder, budget):
@@ -259,21 +267,39 @@ def solve_trial(model, source, folder, budget):
         result.update(status='ERROR',infrastructure_error=True)
     return result
 
-def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False):
+def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False,manual=False,expected_input=None):
+    if group not in ('C','D','D0'):
+        raise ValueError('Invalid group')
+    cp=group=='C'
+    prompt=CP_PROMPT if cp else PROMPT
+    if manual or cp:
+        # A separate caller may already have populated another group's results.
+        # Keep references for the final check only, and never compare this trial to a sibling.
+        case={k:v for k,v in case.items() if k not in ('A','C','D','D0')}
     t0=clock()
     target=work/'input'
     model,summary=prepare_input(source,case,target)
     original=(target/'model.mzn').read_text()
     _,stats=input_stats(target,summary,evidence,extended)
+    if expected_input and any(stats.get(k)!=v for k,v in expected_input.items()):
+        raise ValueError('本次取材与已完成组不同。请恢复批次原有的索引和附件后重试，或新建批次。未请求模型。')
     count=stats['files']
-    own=dict(instance=case['instance'],group=group,protocol={**POLICY,'seconds':budget,'context':stats['context']},
+    protocol={**POLICY,'seconds':budget,'context':stats['context']}
+    if manual or cp:
+        protocol.update(cohort='manual',cohort_sha256=None,historical_routing='disabled')
+    if cp:
+        protocol.update(prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+                        compiler='MiniZinc / OR-Tools CP-SAT 9.15',cp_search='free',
+                        guidance='public-r2 K01-K12')
+    own=dict(instance=case['instance'],group=group,protocol=protocol,
         source_sha256=file_hash(source),dzn_sha256=case['dzn_sha256'],sampling=stats,
         preparation_seconds=clock()-t0,attempts=[],evidence_count=count,
         history_evidence_count=case.get('evidence_count'),evidence_count_matches=count==case.get('evidence_count'),
         llm_model=getattr(client,'model',None),wire=getattr(client,'wire_api',None))
     attempts=own['attempts']
     feedback=None
-    for n in range(1,3 if group=='D' else 2):
+    max_attempts=1+(POLICY['max_repairs'] if group!='D0' else 0)
+    for n in range(1,max_attempts+1):
         folder=work/f'trial-{n}'
         folder.mkdir()
         meta={}
@@ -283,22 +309,26 @@ def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False)
         reason=None
         begin=clock()
         try:
-            if group=='D':
+            if group!='D0':
                 if client is None:
                     raise RuntimeError('模型未配置')
-                emit(f'第 {n} 轮 MIP '+('重构' if n==1 else '修复'))
+                emit(f'第 {n} 轮 '+('CP ' if cp else 'MIP ')+('重构' if n==1 else '修复'))
                 try:
                     meta=generate(target,client=client,summary=summary,evidence=evidence,feedback=feedback,
-                                lookup=lambda q:lookup(model,q),system_prompt=PROMPT,extended=extended)
+                                lookup=lambda q:lookup(model,q),system_prompt=prompt,extended=extended)
                 finally:
                     gen=clock()-begin
             else:
                 meta=dict(kind='identity',mapping='Original x',justification='Compiler control')
             text=(target/'model.mzn').read_text()
-            changed=guard(original,text)
+            changed=(cp_guard if cp else guard)(original,text)
             (folder/'model.mzn').write_text(text)
             os.link(target/'instance.dzn',folder/'instance.dzn')
-            run=solve_trial(model,source,folder,budget)
+            if cp:
+                emit('MiniZinc 展平、CP-SAT 求解与原模型回验')
+                run=solve_cp_trial(model,source,folder,budget)
+            else:
+                run=solve_trial(model,source,folder,budget)
             if not run.get('infrastructure_error') and (
                     run.get('verification')=='FAIL' or run['status'] in ('ERROR','COMPILE_INFEASIBLE')):
                 reason=run.get('verification_error') or run.get('diagnostic') or 'Invalid result'
@@ -330,11 +360,11 @@ def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False)
         if reason:
             run['failure_reason']=reason[:3000]
         save_json(folder/'trial.json',run)
-        if not reason or group!='D' or n>=2:
+        if not reason or n>=max_attempts:
             break
-        feedback=repair_hint(reason)
+        feedback=repair_hint(reason,group)
     final=attempts[-1]
-    check_reference(final,case,model,budget)
+    check_reference(final,case,model,budget,group)
     save_json(folder/'trial.json',final)
     own.update(valid=final['valid'],candidate_generation_seconds=sum(x['generation_seconds'] for x in attempts),
         wall_seconds=clock()-t0,api_error=bool(final.get('api_error')))
@@ -342,12 +372,16 @@ def run_case(source,case,work,group,client,evidence,budget=300,*,extended=False)
     return own
 
 def work_once(cfg):
-    case=BY_NAME[cfg['instance']]
+    extra=cfg.get('extra_case')
+    group=cfg.get('group')
+    if group not in (('C','D') if extra is not None else ('D',)) or cfg.get('context') not in ('matched','extended'):
+        raise ValueError('Invalid group or context')
+    case=extra if extra is not None else BY_NAME[cfg['instance']]
+    if not isinstance(case,dict) or case.get('instance')!=cfg['instance']:
+        raise ValueError('算例与调用信息不一致')
     source=Path(cfg['source'])
     if file_hash(source)!=case['source_sha256']:
         raise ValueError('MPS 文件与上轮指纹不同')
-    if cfg.get('group')!='D' or cfg.get('context') not in ('matched','extended'):
-        raise ValueError('Invalid group or context')
     extended=cfg['context']=='extended'
     work=Path(cfg['folder'])
     evidence=get_evidence(case['instance'],Path(cfg['index']) if cfg.get('index') else None,
@@ -356,11 +390,12 @@ def work_once(cfg):
         target=work/'input'
         _,summary=prepare_input(source,case,target)
         task,stats=input_stats(target,summary,evidence,extended)
-        save_json(work/'preview.json',dict(task=task,sampling=stats,system=PROMPT))
+        save_json(work/'preview.json',dict(task=task,sampling=stats,system=CP_PROMPT if group=='C' else PROMPT))
         return
     client=LLMClient(cfg['base_url'],cfg.get('key',''),cfg['model'],timeout=POLICY['llm_timeout'],
                      wire_api=cfg['wire'],json_mode=True,retries=POLICY['llm_retries'])
-    return run_case(source,case,work,'D',client,evidence,extended=extended)
+    return run_case(source,case,work,group,client,evidence,extended=extended,manual=extra is not None,
+                    expected_input=cfg.get('expected_input'))
 
 if __name__=='__main__':
     cfg=json.load(sys.stdin)

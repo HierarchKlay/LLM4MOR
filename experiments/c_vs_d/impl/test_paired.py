@@ -2,7 +2,6 @@
 import csv
 from io import StringIO
 import json
-from pathlib import Path
 import unittest
 
 from paired import analyze, csv_text
@@ -37,6 +36,20 @@ def record(*attempts):
 
 def pair(c, d, t=300):
     return analyze([case(c)], {('D', 'demo'): record(d)})[str(t)]['rows']['demo']
+
+
+def extra(name='new'):
+    return dict(instance=name, extra=True, tier='manual', matrix={'sense': 'min'},
+                source_sha256='a' * 64, dzn_sha256='b' * 64)
+
+
+def live(group, *attempts, name='new'):
+    data = extra(name)
+    return dict(record(*attempts), group=group, instance=name,
+                sampling=dict(first_task_sha256='c' * 64, sha256='d' * 64),
+                source_sha256=data['source_sha256'], dzn_sha256=data['dzn_sha256'],
+                protocol=dict(clock='engine_input_wall', seconds=300, workers=1, seed=0,
+                              context='matched', rel_gap=0, abs_gap=0, jobs=1))
 
 
 class PairedTest(unittest.TestCase):
@@ -158,11 +171,108 @@ class PairedTest(unittest.TestCase):
         self.assertEqual(rows[-1]['D_objective'], '1/3')
 
     def test_history_alone_cannot_create_d_results(self):
-        fixed = json.loads(Path(__file__).with_name('cases.json').read_text(encoding='utf-8'))
+        fixed = [case(result('OPTIMAL', '3')), case(result('INFEASIBLE'), 'another')]
         report = analyze(fixed, {})
         self.assertEqual(report['300']['summary']['paired'], 0)
         self.assertEqual(report['300']['summary']['pending'], len(fixed))
         self.assertIsNone(report['300']['summary']['geomean_D_over_C'])
+        json.dumps(report, allow_nan=False)
+
+    def test_manual_missing_side_is_not_a_win(self):
+        checked = result('OPTIMAL', '1')
+        # A prefilled C value cannot masquerade as a fresh manual C.
+        item = dict(extra(), A=checked, C=checked)
+        for existing, missing in [('', 'CD'), ('C', 'D'), ('D', 'C')]:
+            reports = {(g, 'new'): live(g, checked) for g in existing}
+            for block in analyze([item], reports, {'new'}).values():
+                r, s = block['rows']['new'], block['summary']
+                self.assertEqual((r['code'], s['pending'], s['paired']), ('pending', 1, 0))
+                self.assertIsNone(r['D_over_C'])
+                self.assertIsNone(r['time_winner'])
+                for group in missing:
+                    self.assertIn(group, r['reason'])
+                    self.assertIsNone(r[group]['proof'])
+                for group in existing:
+                    self.assertEqual(r[group]['proof'], 'OPTIMAL')
+                self.assertEqual(s['C_proved'] + s['D_proved'], 0)
+            self.assertEqual(analyze([item], reports, {})['300']['summary']['not_ready'], 1)
+
+    def test_manual_failure_blocks_pairing_even_if_other_side_is_valid(self):
+        original = result('OPTIMAL', '7')
+        for g in 'CD':
+            for bad in ({'reason': 'local path'}, dict(live(g, original), valid=False),
+                        live(g, dict(original, verification='FAIL')),
+                        live(g, dict(original, infrastructure_error=True))):
+                reports = {('C', 'new'): live('C', original), ('D', 'new'): live('D', original)}
+                reports[g, 'new'] = bad
+                block = analyze([extra()], reports)['300']
+                row = block['rows']['new']
+                self.assertEqual(row['code'], 'failed')
+                self.assertIn(g, row['reason'])
+                self.assertNotIn('local path', json.dumps(row))
+                self.assertEqual(block['summary']['paired'], 0)
+                self.assertEqual(analyze([extra()], {(g, 'new'): bad})['300']['summary']['failed'], 1)
+
+    def test_manual_identity_and_clock_must_match(self):
+        verified = result('OPTIMAL', '0')
+        for group in 'CD':
+            base = live(group, verified)
+            for mismatch in [dict(group='D' if group == 'C' else 'C'), dict(instance='other'),
+                             dict(source_sha256='wrong'), dict(dzn_sha256=None),
+                             dict(protocol={}), dict(protocol=dict(base['protocol'], clock='solve_only')),
+                             dict(protocol=dict(base['protocol'], seconds=60)),
+                             dict(protocol=dict(base['protocol'], workers=8)),
+                             dict(protocol=dict(base['protocol'], context='extended')),
+                             dict(attempts=[dict(verified, seconds=301)]),
+                             dict(attempts=[dict(verified, cp_started=False, highs_started=False)])]:
+                with self.subTest(group=group, mismatch=mismatch):
+                    reports = {(g, 'new'): live(g, verified) for g in 'CD'}
+                    reports[group, 'new'] = dict(base, **mismatch)
+                    row = analyze([extra()], reports)['300']['rows']['new']
+                    self.assertEqual(row['code'], 'failed')
+                    self.assertIsNone(row['time_winner'])
+                    self.assertIsNone(row['D_over_C'])
+
+    def test_manual_evidence_changes_prevent_pairing(self):
+        for field in ('first_task_sha256', 'sha256'):
+            reports={(g,'new'):live(g,result('OPTIMAL','8')) for g in 'CD'}
+            reports['D','new']['sampling'][field]='e' * 64
+            for block in analyze([extra()],reports).values():
+                self.assertEqual(block['rows']['new']['code'],'failed')
+                self.assertEqual(block['summary']['paired'],0)
+
+    def test_manual_feasibility_conflict_excludes_even_early_snapshots(self):
+        c = live('C', result('OPTIMAL', '8', elapsed=130))
+        for d in [result('INFEASIBLE'), result('OPTIMAL', '7'), result(objective='6'),
+                  result(bound='9'), dict(result(), contradiction=True)]:
+            reports = {('C', 'new'): c, ('D', 'new'): live('D', d)}
+            for block in analyze([extra()], reports).values():
+                self.assertEqual(block['rows']['new']['code'], 'conflict')
+                self.assertEqual(block['summary']['paired'], 0)
+                self.assertIsNone(block['rows']['new']['objective_winner'])
+
+    def test_mixed_cohorts_keep_separate_denominators(self):
+        fixed = case(result('INFEASIBLE'))
+        manual = extra()
+        reports = {('C', 'demo'): live('C', result('OPTIMAL', '99'), name='demo'),
+                   ('D', 'demo'): record(result()),
+                   ('C', 'new'): live('C', result('INFEASIBLE'), result('OPTIMAL', '2', elapsed=80)),
+                   ('D', 'new'): live('D', result('OPTIMAL', '2', elapsed=40))}
+        report = analyze([fixed, manual, extra('later')], reports)
+        early, end = report['60'], report['300']
+        self.assertEqual(early['cohorts']['extra']['D_only'], 1)
+        self.assertEqual(early['cohorts']['fixed']['C_only'], 1)
+        self.assertEqual(end['rows']['new']['D_over_C'], 0.5)
+        self.assertEqual(end['cohorts']['extra']['both'], 1)
+        self.assertEqual(end['cohorts']['extra']['pending'], 1)
+        self.assertEqual(end['cohorts']['fixed']['C_only_infeasible'], 1)
+        self.assertEqual(end['summary']['paired'], 2)
+        for block in report.values():
+            for name in ('planned', 'paired', 'pending', 'C_proved', 'D_proved'):
+                self.assertEqual(block['summary'][name], sum(s[name] for s in block['cohorts'].values()))
+        data = csv_text(report)
+        self.assertEqual({(r['instance'], r['cohort']) for r in csv.DictReader(StringIO(data[1:]))},
+                         {('demo', 'fixed'), ('new', 'extra'), ('later', 'extra')})
         json.dumps(report, allow_nan=False)
 
 
